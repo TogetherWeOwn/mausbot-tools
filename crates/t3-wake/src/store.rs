@@ -9,6 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{day_end_ms, day_of};
+use crate::decide::{Cap, Wake, cap};
 
 /// A wake counts as "followed by an action" if the thread moved on within this window.
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
@@ -29,6 +30,14 @@ pub struct WakeRecord {
     pub notice: bool,
     /// `None` until the follow-up check has run.
     pub acted: Option<bool>,
+}
+
+/// The latest stop of a thread that the hourly cap held back. It is sent once the thread's hour
+/// window has room, unless a newer stop was sent first or the stop no longer stands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldWake {
+    pub wake: Wake,
+    pub event_ms: i64,
 }
 
 /// The small conversation t3-wake made for one thread of one bot, reused for every later wake.
@@ -56,6 +65,8 @@ pub struct State {
     pub counts: BTreeMap<String, DayCounts>,
     #[serde(default)]
     pub conversations: Vec<Conversation>,
+    #[serde(default)]
+    pub held: Vec<HeldWake>,
 }
 
 impl State {
@@ -87,6 +98,31 @@ impl State {
             .iter()
             .filter(|w| w.thread_id == thread_id && w.sent_ms >= since_ms)
             .count()
+    }
+
+    /// Records a sent message. A newer send for the thread replaces whatever the cap was holding.
+    pub fn add_wake(&mut self, record: WakeRecord) {
+        self.held.retain(|h| h.wake.thread_id != record.thread_id);
+        self.wakes.push(record);
+    }
+
+    /// Keeps one held stop per thread; the newest wins.
+    pub fn hold(&mut self, wake: Wake, event_ms: i64) {
+        self.held.retain(|h| h.wake.thread_id != wake.thread_id);
+        self.held.push(HeldWake { wake, event_ms });
+    }
+
+    /// Removes and returns the held stops whose thread has room in the hour window that starts at
+    /// `since_ms`. A stop that was already sent is dropped.
+    pub fn take_due_held(&mut self, since_ms: i64) -> Vec<HeldWake> {
+        let (due, waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.held).into_iter().partition(|h| {
+                cap(self.wakes_for_thread_since(&h.wake.thread_id, since_ms)) == Cap::Send
+            });
+        self.held = waiting;
+        due.into_iter()
+            .filter(|h| !self.already_sent(&h.wake.send_id))
+            .collect()
     }
 
     pub fn conversation_for(&self, bot: &str, thread_id: &str) -> Option<&str> {
@@ -311,7 +347,83 @@ mod tests {
     fn a_state_file_from_before_conversations_still_loads() {
         let old = r#"{"cursors":{},"wakes":[],"last_logged_day":null,"last_auth_alert_day":null,"counts":{}}"#;
         let state: State = serde_json::from_str(old).unwrap();
-        assert!(state.conversations.is_empty());
+        assert!(state.conversations.is_empty() && state.held.is_empty());
+    }
+
+    fn held_wake(thread: &str, ordinal: u32) -> Wake {
+        Wake {
+            bot: "bot-a".into(),
+            via: Some(crate::decide::Via::Lead),
+            kind: crate::decide::WakeKind::Parked,
+            thread_id: thread.into(),
+            run_id: Some(format!("run:thread:{thread}:ordinal:{ordinal}")),
+            request_id: None,
+            send_id: format!("send-{thread}-{ordinal}"),
+            text: "text".into(),
+            conversation: None,
+        }
+    }
+
+    fn sent(thread: &str, send_id: &str, sent_ms: i64) -> WakeRecord {
+        WakeRecord {
+            thread_id: thread.into(),
+            send_id: send_id.into(),
+            sent_ms,
+            ..WakeRecord::default()
+        }
+    }
+
+    #[test]
+    fn a_held_stop_is_released_once_when_the_hour_window_has_room() {
+        let mut state = State::default();
+        for n in 0..7 {
+            state
+                .wakes
+                .push(sent("t1", &format!("s{n}"), 1_000 * (n + 1)));
+        }
+        state.hold(held_wake("t1", 8), 9_000);
+        state.hold(held_wake("t1", 9), 9_500);
+        assert_eq!(state.held.len(), 1, "newest stop per thread wins");
+        assert!(state.take_due_held(0).is_empty(), "7 sends in the window");
+        assert_eq!(state.held.len(), 1, "still held");
+        // Two sends age out of the window: 5 left, so there is room again.
+        let due = state.take_due_held(2_500);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].wake.send_id, "send-t1-9");
+        assert!(state.take_due_held(2_500).is_empty(), "released once");
+    }
+
+    #[test]
+    fn a_newer_send_replaces_the_held_stop() {
+        let mut state = State::default();
+        state.hold(held_wake("t1", 8), 9_000);
+        state.hold(held_wake("t2", 3), 9_000);
+        state.add_wake(sent("t1", "newer", 10_000));
+        assert_eq!(state.held.len(), 1);
+        assert_eq!(state.held[0].wake.thread_id, "t2");
+    }
+
+    #[test]
+    fn a_held_stop_that_was_already_sent_is_dropped() {
+        let mut state = State::default();
+        state.hold(held_wake("t1", 8), 9_000);
+        state.wakes.push(sent("t1", "send-t1-8", 9_500));
+        assert!(state.take_due_held(0).is_empty());
+        assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn a_held_stop_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("t3-wake-held-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut state = State::default();
+        state.hold(held_wake("t1", 8), 9_000);
+        state
+            .save(&path, parse_iso_ms("2026-12-07T10:01:00Z").unwrap())
+            .unwrap();
+        let loaded = State::load(&path).unwrap();
+        assert_eq!(loaded.held, state.held);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

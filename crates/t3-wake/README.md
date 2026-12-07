@@ -20,7 +20,7 @@ Wakes the bot that drives a T3 Code thread when the thread stops and nothing ins
 
 Every row that names a lead falls back to the default bot when the project has none. No route means no wake.
 
-The wake text carries ids, kind and outcome only, never thread text. It tells the bot to read only the newest messages (`t3_thread_read`, view `messages`, limit 5) and not the activity log. More than 6 wakes for one thread in an hour become one notice, then silence until the hour ends.
+The wake text carries ids, kind and outcome only, never thread text. It tells the bot to read only the newest messages (`t3_thread_read`, view `messages`, limit 5) and not the activity log. More than 6 wakes for one thread in an hour become one notice. Later stops are held, only the latest per thread, and t3-wake sends it once the thread's hour window has room, unless a newer run has started or the question was answered by then. Held stops are kept in `state.json`, so a restart does not lose them.
 
 ## The driver line
 
@@ -41,7 +41,7 @@ If the id is wrong or the conversation is gone, the send fails, is logged, and c
 
 - `~/.config/t3-wake/token`: a read-only T3 session token. Issue it with `t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 30d --label t3-wake --token-only`. The `mcp-client` subject is required: T3's MCP endpoint rejects the default one.
 - `~/.config/t3-wake/routes.json`: see `routes.example.json`. Reloaded every tick.
-- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, and the dedicated conversations (dropped 8 days after their last use). `heartbeat` holds the time of the last tick in epoch ms.
+- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, stops held by the hourly cap, and the dedicated conversations (dropped 8 days after their last use). `heartbeat` holds the time of the last tick in epoch ms.
 
 ## Daily line
 
