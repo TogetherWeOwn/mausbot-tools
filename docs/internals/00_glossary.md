@@ -4,4 +4,5 @@
 - **Stop**: the moment a thread ends its current turn and waits. A stop is what triggers a wake.
 - **Route**: an entry in `routes.json` that maps a T3 project to the bot that hears about its threads' stops. A `default` bot covers projects with no entry.
 - **Bot**: the automated agent that a route wakes.
+- **Driver**: the bot that started a thread and is working through it. A brief names it on a `driver:` line, and a stop is reported to it before the project's lead.
 - **Wake**: the single call `t3-wake` makes to a bot after a stop.

@@ -16,4 +16,5 @@ Config and secrets live outside the repository, in `~/.config/t3-wake/` for `t3-
 
 - The config directory is trusted input, owned by the user who runs the tool.
 - Events from the T3 Code host are untrusted input. Parse them at the edge into typed values and reject what does not parse.
+- The `driver:` line in a thread's first message is thread text, so it is untrusted. It only picks a bot from the `bots` allow-list in the config. It never names a bot directly.
 - A bot is a downstream consumer. A tool wakes it and does not trust its reply to steer the tool.

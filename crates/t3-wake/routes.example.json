@@ -3,5 +3,8 @@
   "approval": "<bot name or id that tells the owner about approval requests>",
   "projects": {
     "<T3 project id>": { "bot": "<that project's lead bot name or id>", "name": "<display name used in wake text>" }
+  },
+  "bots": {
+    "<driver name as written in a brief>": "<bot name or id that gets stops for threads that brief starts>"
   }
 }
