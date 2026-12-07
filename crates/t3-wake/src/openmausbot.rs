@@ -1,11 +1,11 @@
 //! The only module that runs the `openmausbot` CLI. A wake always names its conversation: an
 //! existing one by id, or a new one by title. There is no path that sends to `current`.
 
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
+
+use crate::cli;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task<'a> {
@@ -37,34 +37,12 @@ fn conversation_id(stdout: &str) -> Result<String, String> {
 /// One message through the CLI, returning the id of the conversation it landed in. A repeated
 /// `--send-id` is a no-op there, and returns the same conversation.
 pub fn send(bot: &str, task: Task, send_id: &str, text: &str) -> Result<String, String> {
-    let mut child = Command::new("openmausbot")
-        .args(args(bot, task, send_id, text))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run openmausbot: {e}"))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => {
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                if status.success() {
-                    return conversation_id(&String::from_utf8_lossy(&output.stdout));
-                }
-                let said = String::from_utf8_lossy(&output.stderr);
-                return Err(format!(
-                    "openmausbot exited {status}: {}",
-                    said.trim().lines().next().unwrap_or("")
-                ));
-            }
-            None if started.elapsed() > Duration::from_secs(60) => {
-                let _ = child.kill();
-                return Err("openmausbot timed out after 60s".into());
-            }
-            None => thread::sleep(Duration::from_millis(100)),
-        }
-    }
+    let stdout = cli::run(
+        "openmausbot",
+        &args(bot, task, send_id, text),
+        Duration::from_secs(60),
+    )?;
+    conversation_id(&stdout)
 }
 
 #[cfg(test)]
