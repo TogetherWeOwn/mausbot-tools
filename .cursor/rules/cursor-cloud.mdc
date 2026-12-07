@@ -1,0 +1,6 @@
+---
+description: Cloud agent setup
+alwaysApply: true
+---
+
+Install `rustup`; `rust-toolchain.toml` pins the compiler. Run `make setup`, then verify with `make check-changed`. Never create or read a real config under `~/.config/t3-wake/`; use `T3_WAKE_CONFIG_DIR` pointed at a scratch directory and the placeholder values in `crates/t3-wake/routes.example.json`.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "T3 Wake Testing"
+  short_description: "Run t3-wake against a scratch config and a fake server"
+  default_prompt: "Use $test-t3-wake to verify the affected flow in a real run of t3-wake."
