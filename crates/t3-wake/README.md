@@ -24,7 +24,11 @@ The wake text carries ids, kind and outcome only, never thread text. It tells th
 
 ## The driver line
 
-T3 does not say which bot started a thread, so a brief says it. Put a line `driver: <name>/<conversation id>` among the first 8 lines of the thread's first message (`driver: <name>` works too, without the id). A slash command or a blank line may come first. t3-wake reads that message, looks the name up in `bots` in `routes.json` without regard to case, and wakes that bot. A name that is not in `bots` is ignored for routing, the wake goes to the lead or default bot, and the log shows `via=unknown_driver`. With `bots` empty, t3-wake does not read the first message.
+T3 does not say which bot started a thread, so a brief says it. Put a line `driver: <bot name>/<conversation id>` among the first 8 lines of the thread's first message (`driver: <bot name>` works too, without the id). A slash command or a blank line may come first. t3-wake reads that message and wakes the bot whose name in `bots` in `routes.json` matches, without regard to case. A bot id that is a value in `bots` matches too.
+
+Bots write this line in prose, so these are tolerated as well: `<name> / <conversation>`, `<name> (<bot id>) conversation <conversation id>`, `<name> (<bot id>) <conversation id>`, `<name> conversation <conversation id>`, and `<bot id>/<conversation id>`. A UUID in parentheses, or the first of two, is the bot id. A UUID after the word `conversation`, or the last of two, is the conversation. Write the canonical form anyway.
+
+A bot that matches neither by name nor by id is ignored for routing, the wake goes to the lead or default bot, and the log shows `via=unknown_driver` with the parsed name, id and conversation. The conversation is dropped then, because t3-wake cannot confirm whose it is. With `bots` empty, t3-wake does not read the first message.
 
 The conversation id is the OpenMausBot conversation the bot drives the thread from. A bot finds its own id as the last component of its task folder, `.../task-workspaces/<bot id>/<conversation id>` (`basename "$PWD"` in a fresh shell, before any `cd`), or as the thread that `list_threads` marks `yours, running`. An id is 1 to 64 letters, digits, `-` or `_`, starting with a letter or digit. Anything else is ignored and the wake takes the dedicated conversation below.
 

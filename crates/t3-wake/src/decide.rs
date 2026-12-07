@@ -36,10 +36,12 @@ pub struct Event {
     pub is_subagent_child: bool,
 }
 
-/// The `driver:` line of a brief: the bot's name, and the conversation that drives the thread.
+/// The `driver:` line of a brief: the bot's name, its bot id when the line gave one, and the
+/// conversation that drives the thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Driver {
     pub name: String,
+    pub id: Option<String>,
     pub conversation: Option<String>,
 }
 
@@ -84,7 +86,8 @@ pub struct Routes {
     pub approval: Option<String>,
     #[serde(default)]
     pub projects: HashMap<String, Route>,
-    /// Driver name as written in a brief -> bot passed to `openmausbot send`. Matched without case.
+    /// Driver name as written in a brief -> bot passed to `openmausbot send`. A brief may give the
+    /// name or the bot id (a value here), and either is matched without case.
     #[serde(default)]
     pub bots: HashMap<String, String>,
 }
@@ -110,14 +113,24 @@ impl Via {
 }
 
 impl Routes {
-    pub fn route(&self, project_id: &str, driver: Option<&str>) -> Option<(&str, Via)> {
-        let named = driver.and_then(|name| {
-            self.bots
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, bot)| bot.as_str())
-        });
-        if let Some(bot) = named {
+    fn bot_of(&self, driver: &Driver) -> Option<&str> {
+        let by_name = self
+            .bots
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&driver.name));
+        let by_id = || {
+            self.bots.iter().find(|(_, bot)| {
+                [Some(driver.name.as_str()), driver.id.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| bot.eq_ignore_ascii_case(id))
+            })
+        };
+        by_name.or_else(by_id).map(|(_, bot)| bot.as_str())
+    }
+
+    pub fn route(&self, project_id: &str, driver: Option<&Driver>) -> Option<(&str, Via)> {
+        if let Some(bot) = driver.and_then(|d| self.bot_of(d)) {
             return Some((bot, Via::Driver));
         }
         let (bot, via) = match self.projects.get(project_id) {
@@ -203,10 +216,6 @@ pub enum Decision {
 
 const READ_NEWEST: &str = "Read only the newest messages: t3_thread_read with threadId, view \"messages\", limit 5. Do not read the activity log.";
 
-fn driver_name(snapshot: &Snapshot) -> Option<&str> {
-    snapshot.driver.as_ref().map(|driver| driver.name.as_str())
-}
-
 fn driver_conversation(snapshot: &Snapshot, via: Option<Via>) -> Option<String> {
     snapshot
         .driver
@@ -227,7 +236,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 InputKind::UserInput => (
                     WakeKind::Question,
                     routes
-                        .route(&event.project_id, driver_name(snapshot))
+                        .route(&event.project_id, snapshot.driver.as_ref())
                         .map(|(bot, via)| (bot, Some(via))),
                 ),
                 InputKind::Approval => {
@@ -271,7 +280,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 Outcome::Completed if snapshot.parked() => (WakeKind::Parked, "completed"),
                 Outcome::Completed => return Decision::Skip(Skip::NotParked),
             };
-            let Some((bot, via)) = routes.route(&event.project_id, driver_name(snapshot)) else {
+            let Some((bot, via)) = routes.route(&event.project_id, snapshot.driver.as_ref()) else {
                 return Decision::Skip(Skip::NoRoute(wake_kind));
             };
             let text = format!(
@@ -581,6 +590,7 @@ mod tests {
         Snapshot {
             driver: Some(Driver {
                 name: name.into(),
+                id: None,
                 conversation: None,
             }),
             ..parked()
@@ -603,6 +613,33 @@ mod tests {
             &routes(),
         ));
         assert_eq!(question.bot, "bot-b");
+    }
+
+    #[test]
+    fn a_driver_matches_by_bot_id_as_well_as_by_name() {
+        let by = |name: &str, id: Option<&str>| Snapshot {
+            driver: Some(Driver {
+                name: name.into(),
+                id: id.map(str::to_owned),
+                conversation: Some("conv-1".into()),
+            }),
+            ..parked()
+        };
+        for snapshot in [
+            by("bot-b", None),
+            by("BOT-B", None),
+            by("not-in-bots", Some("bot-b")),
+        ] {
+            let wake = wake_of(decide(&settled(Outcome::Failed), &snapshot, &routes()));
+            assert_eq!((wake.bot.as_str(), wake.via), ("bot-b", Some(Via::Driver)));
+            assert_eq!(wake.conversation.as_deref(), Some("conv-1"));
+        }
+        let unconfirmed = by("nobody", Some("bot-z"));
+        let wake = wake_of(decide(&settled(Outcome::Failed), &unconfirmed, &routes()));
+        assert_eq!(
+            (wake.bot.as_str(), wake.via, wake.conversation),
+            ("lead-a", Some(Via::UnknownDriver), None)
+        );
     }
 
     #[test]
@@ -647,6 +684,7 @@ mod tests {
         let snapshot = Snapshot {
             driver: Some(Driver {
                 name: "worker-b".into(),
+                id: None,
                 conversation: Some("conv-1".into()),
             }),
             ..parked()
@@ -663,6 +701,7 @@ mod tests {
         let unknown = Snapshot {
             driver: Some(Driver {
                 name: "nobody".into(),
+                id: None,
                 conversation: Some("conv-1".into()),
             }),
             ..parked()

@@ -242,8 +242,14 @@ fn handle(
         return Ok(true);
     };
     if wake.via == Some(Via::UnknownDriver) {
-        let name = snapshot.driver.as_ref().map_or("", |d| d.name.as_str());
-        log!("unknown driver thread={} name={name:?}", wake.thread_id);
+        let driver = snapshot.driver.as_ref();
+        log!(
+            "unknown driver thread={} name={:?} id={:?} conversation={:?}",
+            wake.thread_id,
+            driver.map_or("", |d| d.name.as_str()),
+            driver.and_then(|d| d.id.as_deref()),
+            driver.and_then(|d| d.conversation.as_deref()),
+        );
     }
     if state.already_sent(&wake.send_id) {
         return Ok(true);
