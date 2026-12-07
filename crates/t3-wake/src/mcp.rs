@@ -251,22 +251,68 @@ fn driver_from_page(page: &Value) -> Option<Driver> {
     parse_driver(first.get("text")?.as_str()?)
 }
 
-/// A brief names its bot on a `driver: <name>` or `driver: <name>/<conversation id>` line among its
-/// first 8 lines. The line is thread text, so an id that is not a plain id is dropped.
+/// A brief names its bot on a `driver:` line among its first 8 lines. The canonical form is
+/// `driver: <bot name>/<conversation id>`. Bots also write prose such as
+/// `driver: <name> (<bot id>) conversation <conversation id>`, so the bot id and the conversation
+/// are read from that too. The line is thread text: it only picks a bot from the config, and a
+/// conversation that is not a plain id is dropped.
 pub fn parse_driver(text: &str) -> Option<Driver> {
     text.lines().take(8).find_map(|line| {
         let (key, value) = line.split_once(':')?;
         if !key.trim().eq_ignore_ascii_case("driver") {
             return None;
         }
-        let (name, conversation) = value.split_once('/').unwrap_or((value, ""));
-        let name: String = name.trim().chars().take(60).collect();
-        let conversation = conversation.trim();
-        (!name.is_empty()).then(|| Driver {
-            name,
-            conversation: valid_conversation_id(conversation).then(|| conversation.to_owned()),
-        })
+        parse_driver_value(value)
     })
+}
+
+fn parse_driver_value(value: &str) -> Option<Driver> {
+    let (who, after_slash) = match value.split_once('/') {
+        Some((who, rest)) => (who, Some(rest.trim())),
+        None => (value, None),
+    };
+    let words: Vec<&str> = who
+        .split(|c: char| c.is_whitespace() || "()[],:".contains(c))
+        .map(|word| word.trim_end_matches('.'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let keyword = words
+        .iter()
+        .position(|w| w.eq_ignore_ascii_case("conversation") || w.eq_ignore_ascii_case("conv"));
+    let bot_words = &words[..keyword.unwrap_or(words.len())];
+    let first_uuid = bot_words.iter().position(|w| is_uuid(w));
+    let name_words = &bot_words[..first_uuid.unwrap_or(bot_words.len())];
+    let uuids: Vec<&str> = bot_words.iter().copied().filter(|w| is_uuid(w)).collect();
+    let named_conversation =
+        after_slash.or_else(|| keyword.and_then(|k| words.get(k + 1).copied()));
+    let (id, conversation) = match (named_conversation, uuids.as_slice()) {
+        (Some(conversation), ids) => (ids.first().copied(), Some(conversation)),
+        (None, [bot, conversation, ..]) => (Some(*bot), Some(*conversation)),
+        (None, [bot]) if name_words.is_empty() || who.contains('(') => (Some(*bot), None),
+        (None, [conversation]) => (None, Some(*conversation)),
+        (None, []) => (None, None),
+    };
+    let name: String = if name_words.is_empty() {
+        uuids.first().copied().unwrap_or_default().to_owned()
+    } else {
+        name_words.join(" ")
+    };
+    let name: String = name.chars().take(60).collect();
+    (!name.is_empty()).then(|| Driver {
+        name,
+        id: id.map(str::to_owned),
+        conversation: conversation
+            .filter(|c| valid_conversation_id(c))
+            .map(str::to_owned),
+    })
+}
+
+fn is_uuid(word: &str) -> bool {
+    word.len() == 36
+        && word.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 /// 1 to 64 of `[A-Za-z0-9_-]`, starting with a letter or digit, so it can never read as a flag.
@@ -410,6 +456,7 @@ mod tests {
     fn driver(name: &str, conversation: Option<&str>) -> Driver {
         Driver {
             name: name.into(),
+            id: None,
             conversation: conversation.map(str::to_owned),
         }
     }
@@ -435,6 +482,75 @@ mod tests {
             );
         }
         assert_eq!(parse_driver("driver: /3f2a"), None);
+    }
+
+    const BOT: &str = "30031b38-8a9d-49ef-81f1-a4d408f16bae";
+    const CONV: &str = "5cc25029-d279-41f0-83c7-743ceb5dbda4";
+
+    fn full(name: &str, id: Option<&str>, conversation: Option<&str>) -> Option<Driver> {
+        Some(Driver {
+            name: name.into(),
+            id: id.map(str::to_owned),
+            conversation: conversation.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn driver_line_forms_bots_write_all_give_the_bot_and_the_conversation() {
+        let cases = [
+            (format!("MausBot/{CONV}"), full("MausBot", None, Some(CONV))),
+            (
+                format!("MausBot / {CONV}"),
+                full("MausBot", None, Some(CONV)),
+            ),
+            (
+                format!("MausBot ({BOT}) conversation {CONV}"),
+                full("MausBot", Some(BOT), Some(CONV)),
+            ),
+            (
+                format!("MausBot ({BOT}) Conversation: {CONV}."),
+                full("MausBot", Some(BOT), Some(CONV)),
+            ),
+            (
+                format!("MausBot ({BOT}) {CONV}"),
+                full("MausBot", Some(BOT), Some(CONV)),
+            ),
+            (format!("{BOT}/{CONV}"), full(BOT, Some(BOT), Some(CONV))),
+            (format!("{BOT} {CONV}"), full(BOT, Some(BOT), Some(CONV))),
+            (
+                format!("MausBot conversation {CONV}"),
+                full("MausBot", None, Some(CONV)),
+            ),
+            (format!("MausBot ({BOT})"), full("MausBot", Some(BOT), None)),
+            (format!("MausBot {CONV}"), full("MausBot", None, Some(CONV))),
+        ];
+        for (value, want) in cases {
+            assert_eq!(parse_driver(&format!("driver: {value}")), want, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_line_that_missed_its_conversation_in_the_field_now_parses() {
+        let brief = format!("Driver: MausBot ({BOT}) conversation {CONV}\nGoal: fix it");
+        assert_eq!(parse_driver(&brief), full("MausBot", Some(BOT), Some(CONV)));
+    }
+
+    #[test]
+    fn garbage_after_the_name_never_becomes_a_conversation() {
+        let too_long = "a".repeat(65);
+        for tail in [
+            "conversation".to_owned(),
+            "conversation -rf".to_owned(),
+            "conversation a;b".to_owned(),
+            format!("conversation {too_long}"),
+            "(not-a-uuid) also not".to_owned(),
+        ] {
+            let parsed = parse_driver(&format!("driver: MausBot {tail}")).unwrap();
+            assert_eq!(parsed.conversation, None, "{tail}");
+            assert_eq!(parsed.id, None, "{tail}");
+        }
+        assert_eq!(parse_driver("driver: conversation"), None);
+        assert_eq!(parse_driver("driver: ()"), None);
     }
 
     #[test]

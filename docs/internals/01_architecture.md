@@ -20,5 +20,5 @@ A wake goes to the driver's own conversation, else to one dedicated conversation
 
 - The config directory is trusted input, owned by the user who runs the tool.
 - Events from the T3 Code host are untrusted input. Parse them at the edge into typed values and reject what does not parse.
-- The `driver:` line in a thread's first message is thread text, so it is untrusted. It only picks a bot from the `bots` allow-list in the config. It never names a bot directly. Its optional conversation id is untrusted too: t3-wake accepts only 1 to 64 letters, digits, `-` or `_` starting with a letter or digit, passes it as one argument to `openmausbot`, and sends it only to that allow-listed bot, whose server rejects a conversation that is not its own.
+- The `driver:` line in a thread's first message is thread text, so it is untrusted. It only picks a bot from the `bots` allow-list in the config, by name or by the bot id the config holds. It never names a bot directly. Its optional conversation id is untrusted too: t3-wake accepts only 1 to 64 letters, digits, `-` or `_` starting with a letter or digit, passes it as one argument to `openmausbot`, and sends it only to that allow-listed bot, whose server rejects a conversation that is not its own.
 - A bot is a downstream consumer. A tool wakes it and does not trust its reply to steer the tool.

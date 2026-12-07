@@ -10,7 +10,7 @@ mod mcp;
 mod openmausbot;
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, fs, thread};
@@ -89,6 +89,7 @@ fn run() -> Result<(), String> {
     let mut state = State::load(&config.state_path).map_err(|e| format!("state: {e}"))?;
     let mut routes = config.routes()?;
     let mut attempts: HashMap<String, u32> = HashMap::new();
+    let mut decided: HashSet<String> = HashSet::new();
     log!(
         "start url={} dry_run={} routes={} default={}",
         config.url,
@@ -106,7 +107,15 @@ fn run() -> Result<(), String> {
         }
         let mut next_poll_ms = 30_000;
         for stream in STREAMS {
-            match drain(&config, &mcp, &routes, &mut state, &mut attempts, stream) {
+            match drain(
+                &config,
+                &mcp,
+                &routes,
+                &mut state,
+                &mut attempts,
+                &mut decided,
+                stream,
+            ) {
                 Ok(ms) => next_poll_ms = next_poll_ms.min(ms),
                 Err(McpError::Unauthorized) => {
                     log!("T3 rejected the token (401)");
@@ -142,6 +151,7 @@ fn drain(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
+    decided: &mut HashSet<String>,
     stream: &str,
 ) -> Result<u64, McpError> {
     let mut next_poll_ms = 30_000;
@@ -154,15 +164,11 @@ fn drain(
             state.count_today(now).truncated += 1;
         }
         state.count_today(now).malformed += u32::try_from(poll.malformed).unwrap_or(u32::MAX);
-        let superseded = decide::superseded(&poll.events);
-        for (index, event) in poll.events.iter().enumerate() {
-            if superseded.contains(&index) {
-                log_decision(event, &Decision::Skip(Skip::Superseded));
-                continue;
-            }
-            if !handle(config, mcp, routes, state, attempts, event)? {
-                return Ok(next_poll_ms);
-            }
+        let done = run_batch(&poll.events, decided, |event| {
+            handle(config, mcp, routes, state, attempts, event)
+        })?;
+        if !done {
+            return Ok(next_poll_ms);
         }
         state.cursors.insert(stream.to_owned(), poll.cursor);
         if !poll.has_more {
@@ -170,6 +176,40 @@ fn drain(
         }
     }
     Ok(next_poll_ms)
+}
+
+/// What identifies one decision: a settled run of a thread, or else the event.
+fn decided_key(event: &Event) -> String {
+    match &event.kind {
+        EventKind::RunSettled { run_id, .. } => format!("{}|{run_id}", event.thread_id),
+        _ => event.id.clone(),
+    }
+}
+
+/// Decides each event of one polled batch. `Ok(false)` means the batch must be polled again, and
+/// an event decided in an earlier pass over it, a skip included, is not decided or logged again.
+fn run_batch(
+    events: &[Event],
+    decided: &mut HashSet<String>,
+    mut handle: impl FnMut(&Event) -> Result<bool, McpError>,
+) -> Result<bool, McpError> {
+    let superseded = decide::superseded(events);
+    for (index, event) in events.iter().enumerate() {
+        let key = decided_key(event);
+        if decided.contains(&key) {
+            continue;
+        }
+        if superseded.contains(&index) {
+            log_decision(event, &Decision::Skip(Skip::Superseded));
+        } else if !handle(event)? {
+            return Ok(false);
+        }
+        decided.insert(key);
+    }
+    for event in events {
+        decided.remove(&decided_key(event));
+    }
+    Ok(true)
 }
 
 /// `Ok(true)`: done with this event. `Ok(false)`: try the whole batch again next tick.
@@ -242,8 +282,14 @@ fn handle(
         return Ok(true);
     };
     if wake.via == Some(Via::UnknownDriver) {
-        let name = snapshot.driver.as_ref().map_or("", |d| d.name.as_str());
-        log!("unknown driver thread={} name={name:?}", wake.thread_id);
+        let driver = snapshot.driver.as_ref();
+        log!(
+            "unknown driver thread={} name={:?} id={:?} conversation={:?}",
+            wake.thread_id,
+            driver.map_or("", |d| d.name.as_str()),
+            driver.and_then(|d| d.id.as_deref()),
+            driver.and_then(|d| d.conversation.as_deref()),
+        );
     }
     if state.already_sent(&wake.send_id) {
         return Ok(true);
@@ -582,5 +628,50 @@ fn report_days(state: &mut State) {
         let counts = state.counts.get(&day).cloned().unwrap_or_default();
         log!("{}", summarize(&day, &state.wakes).line(&counts));
         state.last_logged_day = Some(day);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settled(id: &str, thread: &str, ordinal: u32) -> Event {
+        Event {
+            id: id.into(),
+            kind: EventKind::RunSettled {
+                run_id: format!("run:thread:{thread}:ordinal:{ordinal}"),
+                outcome: decide::Outcome::Completed,
+            },
+            thread_id: thread.into(),
+            project_id: "p".into(),
+            occurred_at_ms: 0,
+            is_subagent_child: false,
+        }
+    }
+
+    #[test]
+    fn a_batch_polled_again_decides_each_run_once_and_forgets_it_when_done() {
+        let batch = [
+            settled("e1", "t1", 2),
+            settled("e2", "t1", 3),
+            settled("e3", "t2", 5),
+        ];
+        let mut decided = HashSet::new();
+        let mut handled = Vec::new();
+        let mut pass = |hold_e3: bool, decided: &mut HashSet<String>| {
+            run_batch(&batch, decided, |event| {
+                if event.id == "e3" && hold_e3 {
+                    return Ok(false);
+                }
+                handled.push(event.id.clone());
+                Ok(true)
+            })
+            .unwrap()
+        };
+        assert!(!pass(true, &mut decided));
+        assert_eq!(decided.len(), 2);
+        assert!(pass(false, &mut decided));
+        assert_eq!(handled, ["e2", "e3"]);
+        assert!(decided.is_empty());
     }
 }
