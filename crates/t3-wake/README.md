@@ -43,11 +43,13 @@ Some things a run waits for are cards in the thread's activity, not runtime requ
 T3 shows only a card's label (its title) and status. It does not expose a secret's reason, delivery kind or fields, and no value ever passes through t3-wake. The wake carries the label, the run's last message, and for a secret one routing rule, first match wins:
 
 1. The label or the last message names an outside provider (Cloudflare, GitHub, Google, Stripe, OpenAI, Anthropic, Apple, AWS, Azure, 1Password, a password, and a few more): owner-held, tell the owner.
-2. The label names one of our own services, by its whole project name in `routes.json`: an agent can likely mint it, so tell the thread to create it instead of waiting.
+2. The label names one of our own services, by its whole project name in `routes.json`: an agent can likely create it.
 3. The last message says the key is minted, a test key, or throwaway: the same.
 4. Anything else: owner-held.
 
-t3-wake never fills a card. T3 offers no outside way to answer one; only its web UI can.
+t3-wake never fills a card. T3 offers no outside way to answer one; only its web UI can. A message sent to the thread waits until the card closes, so the wake tells the bot to interrupt the run before it tells the thread anything.
+
+With `secrets_vault` set in `routes.json`, a secret's wake also says where the secret goes: create it (agent-made) or have the owner add it (owner-held) as an item titled with the card's label in that 1Password vault, then interrupt the run and tell the thread to fetch it. The thread reads it from 1Password itself, so the value never passes through the bot's message or t3-wake.
 
 ## The driver line
 

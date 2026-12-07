@@ -6,5 +6,6 @@
   },
   "bots": {
     "<driver name as written in a brief>": "<bot name or id that gets stops for threads that brief starts; a brief may also name this id>"
-  }
+  },
+  "secrets_vault": "<optional: 1Password vault the threads read their secrets from>"
 }
