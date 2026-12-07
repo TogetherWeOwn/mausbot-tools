@@ -122,21 +122,16 @@ impl Routes {
         if let Some(bot) = named {
             return Some((bot, Via::Driver));
         }
-        let unknown = driver.is_some();
-        if let Some(lead) = self.projects.get(project_id) {
-            let via = if unknown {
-                Via::UnknownDriver
-            } else {
-                Via::Lead
-            };
-            return Some((lead.bot.as_str(), via));
-        }
-        let via = if unknown {
+        let (bot, via) = match self.projects.get(project_id) {
+            Some(lead) => (lead.bot.as_str(), Via::Lead),
+            None => (self.default.as_deref()?, Via::Default),
+        };
+        let via = if driver.is_some() {
             Via::UnknownDriver
         } else {
-            Via::Default
+            via
         };
-        self.default.as_deref().map(|bot| (bot, via))
+        Some((bot, via))
     }
 
     fn approver(&self) -> Option<&str> {
