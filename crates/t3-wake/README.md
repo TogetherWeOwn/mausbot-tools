@@ -6,7 +6,7 @@ Wakes the bot that drives a T3 Code thread when the thread stops and nothing ins
 
 1. Polls T3's MCP Events feed (`events/poll`, protocol `2026-07-28`) with a read-only token and a saved cursor, for `thread.run_settled`, `thread.needs_input` and `thread.input_resolved`.
 2. For a completed run it reads the thread once (`t3_thread_read`) and builds a snapshot. `decide(event, snapshot, routes)` in `src/decide.rs` is a pure function: it returns a wake or a reason to skip.
-3. A wake is one `openmausbot send <bot> --send-id <hash>` call. The send id is a stable hash of kind, thread and run (or request), so a repeat is a no-op. The cursor moves only after every event in a batch is handled, so a crash re-sends nothing.
+3. A wake is one `openmausbot send <bot> --task <conversation> --send-id <hash>` call (see [Where a wake goes](#where-a-wake-goes)). The send id is a stable hash of kind, thread and run (or request), so a repeat is a no-op. The cursor moves only after every event in a batch is handled, so a crash re-sends nothing.
 
 ## When a bot is woken
 
@@ -21,17 +21,28 @@ Wakes the bot that drives a T3 Code thread when the thread stops and nothing ins
 
 Every row that names a lead falls back to the default bot when the project has none. No route means no wake.
 
-The wake text carries ids, kind and outcome only, never thread text. More than 6 wakes for one thread in an hour become one notice, then silence until the hour ends.
+The wake text carries ids, kind and outcome only, never thread text. It tells the bot to read only the newest messages (`t3_thread_read`, view `messages`, limit 5) and not the activity log. More than 6 wakes for one thread in an hour become one notice, then silence until the hour ends.
 
 ## The driver line
 
-T3 does not say which bot started a thread, so a brief says it. Put a line `driver: <name>` among the first 8 lines of the thread's first message. A slash command or a blank line may come first. t3-wake reads that message, looks the name up in `bots` in `routes.json` without regard to case, and wakes that bot. A name that is not in `bots` is ignored for routing, the wake goes to the lead or default bot, and the log shows `via=unknown_driver`. With `bots` empty, t3-wake does not read the first message.
+T3 does not say which bot started a thread, so a brief says it. Put a line `driver: <name>/<conversation id>` among the first 8 lines of the thread's first message (`driver: <name>` works too, without the id). A slash command or a blank line may come first. t3-wake reads that message, looks the name up in `bots` in `routes.json` without regard to case, and wakes that bot. A name that is not in `bots` is ignored for routing, the wake goes to the lead or default bot, and the log shows `via=unknown_driver`. With `bots` empty, t3-wake does not read the first message.
+
+The conversation id is the OpenMausBot conversation the bot drives the thread from. A bot finds its own id as the last component of its task folder, `.../task-workspaces/<bot id>/<conversation id>` (`basename "$PWD"` in a fresh shell, before any `cd`), or as the thread that `list_threads` marks `yours, running`. An id is 1 to 64 letters, digits, `-` or `_`, starting with a letter or digit. Anything else is ignored and the wake takes the dedicated conversation below.
+
+## Where a wake goes
+
+A wake never goes to `current`, so it never lands in whatever conversation the bot has open.
+
+1. The conversation on the driver line, when the wake goes to the driver.
+2. Otherwise one small dedicated conversation per bot and thread, titled `T3: <thread title>`. t3-wake creates it on the first wake and reuses it for every later one. The auth alert uses its own, titled `T3: t3-wake alerts`.
+
+If the id is wrong or the conversation is gone, the send fails, is logged, and counts in `send_failed`. t3-wake does not fall back to another conversation.
 
 ## Files (all outside the repo)
 
 - `~/.config/t3-wake/token`: a read-only T3 session token. Issue it with `t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 30d --label t3-wake --token-only`. The `mcp-client` subject is required: T3's MCP endpoint rejects the default one.
 - `~/.config/t3-wake/routes.json`: see `routes.example.json`. Reloaded every tick.
-- `~/.local/state/t3-wake/state.json`: cursors and the last 8 days of wakes. `heartbeat` holds the time of the last tick in epoch ms.
+- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, and the dedicated conversations (dropped 8 days after their last use). `heartbeat` holds the time of the last tick in epoch ms.
 
 ## Daily line
 

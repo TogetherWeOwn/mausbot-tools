@@ -31,6 +31,15 @@ pub struct WakeRecord {
     pub acted: Option<bool>,
 }
 
+/// The small conversation t3-wake made for one thread of one bot, reused for every later wake.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Conversation {
+    pub bot: String,
+    pub thread_id: String,
+    pub conversation_id: String,
+    pub used_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DayCounts {
     pub send_failed: u32,
@@ -45,6 +54,8 @@ pub struct State {
     pub last_logged_day: Option<String>,
     pub last_auth_alert_day: Option<String>,
     pub counts: BTreeMap<String, DayCounts>,
+    #[serde(default)]
+    pub conversations: Vec<Conversation>,
 }
 
 impl State {
@@ -58,6 +69,7 @@ impl State {
 
     pub fn save(&mut self, path: &Path, now_ms: i64) -> io::Result<()> {
         self.wakes.retain(|w| now_ms - w.sent_ms < KEEP_MS);
+        self.conversations.retain(|c| now_ms - c.used_ms < KEEP_MS);
         let keep_from = day_of(now_ms - KEEP_MS);
         self.counts.retain(|day, _| *day >= keep_from);
         write_atomic(
@@ -75,6 +87,32 @@ impl State {
             .iter()
             .filter(|w| w.thread_id == thread_id && w.sent_ms >= since_ms)
             .count()
+    }
+
+    pub fn conversation_for(&self, bot: &str, thread_id: &str) -> Option<&str> {
+        self.conversations
+            .iter()
+            .find(|c| c.bot == bot && c.thread_id == thread_id)
+            .map(|c| c.conversation_id.as_str())
+    }
+
+    pub fn remember_conversation(&mut self, bot: &str, thread_id: &str, id: &str, now_ms: i64) {
+        match self
+            .conversations
+            .iter_mut()
+            .find(|c| c.bot == bot && c.thread_id == thread_id)
+        {
+            Some(known) => {
+                known.conversation_id = id.to_owned();
+                known.used_ms = now_ms;
+            }
+            None => self.conversations.push(Conversation {
+                bot: bot.to_owned(),
+                thread_id: thread_id.to_owned(),
+                conversation_id: id.to_owned(),
+                used_ms: now_ms,
+            }),
+        }
     }
 
     pub fn already_sent(&self, send_id: &str) -> bool {
@@ -255,6 +293,25 @@ mod tests {
         assert_eq!(loaded.wakes.len(), 1);
         assert!(!path.with_extension("tmp").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dedicated_conversation_is_reused_per_bot_and_thread_only() {
+        let mut state = State::default();
+        state.remember_conversation("bot-a", "t1", "conv-1", 10);
+        assert_eq!(state.conversation_for("bot-a", "t1"), Some("conv-1"));
+        assert_eq!(state.conversation_for("bot-a", "t2"), None);
+        assert_eq!(state.conversation_for("bot-b", "t1"), None);
+        state.remember_conversation("bot-a", "t1", "conv-1", 20);
+        assert_eq!(state.conversations.len(), 1);
+        assert_eq!(state.conversations[0].used_ms, 20);
+    }
+
+    #[test]
+    fn a_state_file_from_before_conversations_still_loads() {
+        let old = r#"{"cursors":{},"wakes":[],"last_logged_day":null,"last_auth_alert_day":null,"counts":{}}"#;
+        let state: State = serde_json::from_str(old).unwrap();
+        assert!(state.conversations.is_empty());
     }
 
     #[test]

@@ -7,12 +7,12 @@
 mod clock;
 mod decide;
 mod mcp;
+mod openmausbot;
 mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{env, fs, thread};
 
 use clock::{day_of, format_iso, now_ms};
@@ -21,6 +21,7 @@ use decide::{
     decide,
 };
 use mcp::{Mcp, McpError};
+use openmausbot::Task;
 use store::{FOLLOWUP_MS, State, WakeRecord, days_to_log, summarize};
 
 const STREAMS: [&str; 3] = [
@@ -227,7 +228,7 @@ fn handle(
         return Ok(true);
     };
     if wake.via == Some(Via::UnknownDriver) {
-        let name = snapshot.driver.as_deref().unwrap_or_default();
+        let name = snapshot.driver.as_ref().map_or("", |d| d.name.as_str());
         log!("unknown driver thread={} name={name:?}", wake.thread_id);
     }
     if state.already_sent(&wake.send_id) {
@@ -251,14 +252,33 @@ fn handle(
             }
         };
     if config.dry_run {
-        log!("dry-run would send bot={} id={send_id}", wake.bot);
+        let target = Target::pick(
+            state,
+            &wake.bot,
+            &wake.thread_id,
+            wake.conversation.as_deref(),
+        );
+        log!(
+            "dry-run would send bot={} id={send_id} {}",
+            wake.bot,
+            target.describe()
+        );
         return Ok(true);
     }
-    match send(&wake.bot, &send_id, &text) {
-        Ok(()) => {
+    let delivered = deliver(
+        state,
+        &wake.bot,
+        &wake.thread_id,
+        wake.conversation.as_deref(),
+        &send_id,
+        &text,
+        || new_title(mcp, &wake.thread_id),
+    );
+    match delivered {
+        Ok((conversation, to)) => {
             let sent_ms = now_ms();
             log!(
-                "wake sent kind={} thread={} bot={} via={} latency_ms={}",
+                "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={}",
                 if notice { "cap" } else { wake.kind.as_str() },
                 wake.thread_id,
                 wake.bot,
@@ -344,42 +364,79 @@ fn log_decision(event: &Event, decision: &Decision) {
     log!("decision thread={} {what} -> {verdict}", event.thread_id);
 }
 
-/// One message per wake through the openmausbot CLI. A repeated `--send-id` is a no-op there.
-fn send(bot: &str, send_id: &str, text: &str) -> Result<(), String> {
-    let mut child = Command::new("openmausbot")
-        .args([
-            "send",
-            bot,
-            "--task",
-            "current",
-            "--send-id",
-            send_id,
-            "--text",
-            text,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run openmausbot: {e}"))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) if status.success() => return Ok(()),
-            Some(status) => {
-                let output = child.wait_with_output().map_err(|e| e.to_string())?;
-                let said = String::from_utf8_lossy(&output.stderr);
-                return Err(format!(
-                    "openmausbot exited {status}: {}",
-                    said.trim().lines().next().unwrap_or("")
-                ));
-            }
-            None if started.elapsed() > Duration::from_secs(60) => {
-                let _ = child.kill();
-                return Err("openmausbot timed out after 60s".into());
-            }
-            None => thread::sleep(Duration::from_millis(100)),
+/// Where one message goes: the driver's own conversation, the one t3-wake made for this bot and
+/// thread, or (`conversation` empty) a new one.
+struct Target {
+    to: &'static str,
+    conversation: Option<String>,
+}
+
+impl Target {
+    fn pick(state: &State, bot: &str, thread_id: &str, driver_conversation: Option<&str>) -> Self {
+        if let Some(id) = driver_conversation {
+            return Self {
+                to: "driver",
+                conversation: Some(id.to_owned()),
+            };
         }
+        match state.conversation_for(bot, thread_id) {
+            Some(id) => Self {
+                to: "saved",
+                conversation: Some(id.to_owned()),
+            },
+            None => Self {
+                to: "new",
+                conversation: None,
+            },
+        }
+    }
+
+    fn describe(&self) -> String {
+        match &self.conversation {
+            Some(id) => format!("to={} conv={id}", self.to),
+            None => format!("to={}", self.to),
+        }
+    }
+}
+
+/// Sends one message and returns the conversation it landed in and which target was used. A
+/// conversation t3-wake made is remembered; the driver's own is never stored.
+fn deliver(
+    state: &mut State,
+    bot: &str,
+    thread_id: &str,
+    driver_conversation: Option<&str>,
+    send_id: &str,
+    text: &str,
+    title: impl FnOnce() -> String,
+) -> Result<(String, &'static str), String> {
+    let target = Target::pick(state, bot, thread_id, driver_conversation);
+    let sent = match &target.conversation {
+        Some(id) => openmausbot::send(bot, Task::Existing(id), send_id, text),
+        None => {
+            let title = title();
+            openmausbot::send(bot, Task::New { title: &title }, send_id, text)
+        }
+    };
+    let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
+    if target.to != "driver" {
+        state.remember_conversation(bot, thread_id, &conversation, now_ms());
+    }
+    Ok((conversation, target.to))
+}
+
+/// `T3: ` and the first line of the thread's title, or its id when T3 gives no title.
+fn new_title(mcp: &Mcp, thread_id: &str) -> String {
+    let title = match mcp.thread_state(thread_id) {
+        Ok(thread) => thread.title,
+        Err(why) => {
+            log!("thread={thread_id} title unavailable: {why}");
+            String::new()
+        }
+    };
+    match title.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => format!("T3: {line}"),
+        None => format!("T3: {thread_id}"),
     }
 }
 
@@ -394,8 +451,11 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     }
     let id = decide::send_id(WakeKind::Approval, "t3-wake-auth", &today);
     let text = "[t3-wake] T3 rejected the t3-wake token (401). No wakes until it is reissued: t3 auth session issue --scope orchestration:read --subject mcp-client, then replace ~/.config/t3-wake/token.";
-    match send(bot, &id, text) {
-        Ok(()) => state.last_auth_alert_day = Some(today),
+    let sent = deliver(state, bot, "t3-wake", None, &id, text, || {
+        "T3: t3-wake alerts".to_owned()
+    });
+    match sent {
+        Ok(_) => state.last_auth_alert_day = Some(today),
         Err(why) => log!("auth alert not sent: {why}"),
     }
 }
