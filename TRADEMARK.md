@@ -30,4 +30,4 @@ The only official Mausbot Tools websites and distributions are:
 
 ## Contact
 
-For trademark permission requests or to report unauthorized use or impersonation, contact [TODO(owner): legal contact](mailto:TODO(owner): legal contact).
+For trademark permission requests or to report unauthorized use or impersonation, contact [legal@two.gg](mailto:legal@two.gg).
