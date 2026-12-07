@@ -5,15 +5,14 @@ Wakes the bot that drives a T3 Code thread when the thread stops and nothing ins
 ## How it works
 
 1. Polls T3's MCP Events feed (`events/poll`, protocol `2026-07-28`) with a read-only token and a saved cursor, for `thread.run_settled`, `thread.needs_input` and `thread.input_resolved`.
-2. For a completed run it reads the thread once (`t3_thread_read`) and builds a snapshot. `decide(event, snapshot, routes)` in `src/decide.rs` is a pure function: it returns a wake or a reason to skip.
-3. A wake is one `openmausbot send <bot> --task <conversation> --send-id <hash>` call (see [Where a wake goes](#where-a-wake-goes)). The send id is a stable hash of kind, thread and run (or request), so a repeat is a no-op. The cursor moves only after every event in a batch is handled, so a crash re-sends nothing.
+2. For a completed run it reads the thread header once (`t3_thread_read`) and builds a snapshot. `decide(event, snapshot, routes)` in `src/decide.rs` is a pure function: it returns a wake or a reason to skip.
+3. A wake is one `openmausbot send <bot> --task <conversation> --send-id <hash>` call (see [Where a wake goes](#where-a-wake-goes)). The send id is a stable hash of kind, thread and run (or request), so a repeat is a no-op. When several runs of one thread settle in the same poll, only the newest is decided and woken (`skip(Superseded)` for the rest), so one stop is one wake. A completed run is also held until a poll interval (30 s) has passed since it settled, so a bot that starts the next run at once gets one wake for the pair. The cursor moves only after every event in a batch is handled, so a crash re-sends nothing.
 
 ## When a bot is woken
 
 | Event | Woken bot |
 |---|---|
-| Run completed, and an outside client (a bot) sent the message that started it | the driver, else the project's lead (`finished`) |
-| Run completed, not asked for by a bot, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR. A settled, archived or snoozed thread counts as parked: those are inbox marks, and T3 settles a finished thread itself | the driver, else the project's lead (`parked`) |
+| Run completed, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR. A settled, archived or snoozed thread counts as parked: those are inbox marks, and T3 settles a finished thread itself | the driver, else the project's lead (`parked`) |
 | Run failed | the driver, else the project's lead (`failed`) |
 | `user_input` question | the driver, else the project's lead (`question`) |
 | `approval` request | the approval bot (`approval`) |
