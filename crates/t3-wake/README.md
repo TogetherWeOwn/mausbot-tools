@@ -1,0 +1,42 @@
+# t3-wake
+
+Wakes the bot that drives a T3 Code thread when the thread stops and nothing inside T3 will wake it again. It runs no model, reads no T3 database, never sends to a thread, and never nudges.
+
+## How it works
+
+1. Polls T3's MCP Events feed (`events/poll`, protocol `2026-07-28`) with a read-only token and a saved cursor, for `thread.run_settled`, `thread.needs_input` and `thread.input_resolved`.
+2. For a completed run it reads the thread once (`t3_thread_read`) and builds a snapshot. `decide(event, snapshot, routes)` in `src/decide.rs` is a pure function: it returns a wake or a reason to skip.
+3. A wake is one `openmausbot send <bot> --send-id <hash>` call. The send id is a stable hash of kind, thread and run (or request), so a repeat is a no-op. The cursor moves only after every event in a batch is handled, so a crash re-sends nothing.
+
+## When a bot is woken
+
+| Event | Woken bot |
+|---|---|
+| Run completed, and an outside client (a bot) sent the message that started it | the project's lead (`finished`) |
+| Run completed, not asked for by a bot, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR, not settled, archived or snoozed | the project's lead (`parked`) |
+| Run failed | the project's lead (`failed`) |
+| `user_input` question | the project's lead (`question`) |
+| `approval` request | the approval bot (`approval`) |
+| Interrupted, cancelled, subagent child, `input_resolved`, PR-watch runs on watched PRs | no one |
+
+The wake text carries ids, kind and outcome only, never thread text. More than 6 wakes for one thread in an hour become one notice, then silence until the hour ends.
+
+## Files (all outside the repo)
+
+- `~/.config/t3-wake/token`: a read-only T3 session token. Issue it with `t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 30d --label t3-wake --token-only`. The `mcp-client` subject is required: T3's MCP endpoint rejects the default one.
+- `~/.config/t3-wake/routes.json`: see `routes.example.json`. Reloaded every tick.
+- `~/.local/state/t3-wake/state.json`: cursors and the last 8 days of wakes. `heartbeat` holds the time of the last tick in epoch ms.
+
+## Daily line
+
+Once a day t3-wake logs `daily day=… wakes=… median_latency=… acted=a/b (p%) send_failed=… truncated=…`. A wake counts as followed by an action when, 30 minutes later, the thread has a newer run, is settled or archived, or (for questions) has no pending request. This undercounts a bot that only messages another bot.
+
+## Run
+
+```
+cargo build --release --target x86_64-unknown-linux-musl
+install -m 755 target/x86_64-unknown-linux-musl/release/t3-wake ~/.local/bin/
+cp crates/t3-wake/t3-wake.service ~/.config/systemd/user/ && systemctl --user enable --now t3-wake
+```
+
+Flags: `--once` (one tick, then exit), `--dry-run` (decide and log, send nothing). Off switch: `systemctl --user disable --now t3-wake`.

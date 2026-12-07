@@ -1,0 +1,17 @@
+[Unit]
+Description=t3-wake: wake the bot that drives a T3 thread when it stops
+After=network.target t3code.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/t3-wake
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+Nice=10
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target
