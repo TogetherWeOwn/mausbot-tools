@@ -49,7 +49,6 @@ pub struct Snapshot {
     pub snoozed: bool,
     /// The run's opening message was sent by an outside MCP client (a bot), not by T3 or the owner.
     pub run_started_by_outside_send: bool,
-    /// The `driver:` name from the thread's first message, as written.
     pub driver: Option<String>,
 }
 
@@ -90,7 +89,6 @@ pub struct Routes {
     pub bots: HashMap<String, String>,
 }
 
-/// Why a wake went to the bot it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
     Driver,

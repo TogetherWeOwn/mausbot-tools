@@ -158,7 +158,6 @@ impl Mcp {
         snapshot.ok_or_else(|| McpError::Failed("t3_thread_read: empty".into()))
     }
 
-    /// The `driver:` name in the thread's first message, if the first message is a user message.
     pub fn driver(&self, thread_id: &str) -> Result<Option<String>, McpError> {
         let page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "afterPosition": -1, "limit": 1, "maxCharsPerItem": 600, "runLimit": 1}))?;
         Ok(driver_from_page(&page))
