@@ -18,7 +18,7 @@ use std::{env, fs, thread};
 use clock::{day_of, format_iso, now_ms};
 use decide::{
     Cap, Decision, Event, EventKind, Routes, Skip, Snapshot, Via, Wake, WakeKind, cap, cap_notice,
-    decide,
+    decide, held_still_stands,
 };
 use mcp::{Mcp, McpError};
 use openmausbot::Task;
@@ -120,6 +120,7 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        flush_held(&config, &mcp, &mut state);
         follow_up(&mcp, &mut state);
         report_days(&mut state);
         let now = now_ms();
@@ -255,12 +256,13 @@ fn handle(
                 let (id, text) = cap_notice(&wake.thread_id, now / HOUR_MS);
                 (id, text, true)
             }
-            Cap::Silent => {
+            Cap::Hold => {
                 log!(
-                    "cap thread={} held back {}",
+                    "cap thread={} held {} until the hour window has room",
                     wake.thread_id,
                     wake.kind.as_str()
                 );
+                state.hold(wake, event.occurred_at_ms);
                 return Ok(true);
             }
         };
@@ -278,29 +280,16 @@ fn handle(
         );
         return Ok(true);
     }
-    let delivered = deliver(
+    match send_wake(
+        mcp,
         state,
-        &wake.bot,
-        &wake.thread_id,
-        wake.conversation.as_deref(),
-        &send_id,
+        &wake,
+        event.occurred_at_ms,
+        send_id,
         &text,
-        || new_title(mcp, &wake.thread_id),
-    );
-    match delivered {
-        Ok((conversation, to)) => {
-            let sent_ms = now_ms();
-            log!(
-                "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={}",
-                if notice { "cap" } else { wake.kind.as_str() },
-                wake.thread_id,
-                wake.bot,
-                wake.via.map_or("approval", Via::as_str),
-                sent_ms - event.occurred_at_ms
-            );
-            state
-                .wakes
-                .push(record(&wake, send_id, event, sent_ms, notice));
+        notice,
+    ) {
+        Ok(()) => {
             attempts.remove(&event.id);
             Ok(true)
         }
@@ -310,6 +299,83 @@ fn handle(
             event,
             &format!("send: {why}"),
         )),
+    }
+}
+
+/// Delivers one message for `wake` and records it. A newer send replaces a held stop of the thread.
+fn send_wake(
+    mcp: &Mcp,
+    state: &mut State,
+    wake: &Wake,
+    event_ms: i64,
+    send_id: String,
+    text: &str,
+    notice: bool,
+) -> Result<(), String> {
+    let (conversation, to) = deliver(
+        state,
+        &wake.bot,
+        &wake.thread_id,
+        wake.conversation.as_deref(),
+        &send_id,
+        text,
+        || new_title(mcp, &wake.thread_id),
+    )?;
+    let sent_ms = now_ms();
+    log!(
+        "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={}",
+        if notice { "cap" } else { wake.kind.as_str() },
+        wake.thread_id,
+        wake.bot,
+        wake.via.map_or("approval", Via::as_str),
+        sent_ms - event_ms
+    );
+    state.add_wake(record(wake, send_id, event_ms, sent_ms, notice));
+    Ok(())
+}
+
+/// A held stop is given up on after this long, so one that cannot be sent never lingers.
+const HELD_GIVE_UP_MS: i64 = 4 * HOUR_MS;
+
+/// Sends each stop the hourly cap held back, once its thread has room in the hour window and the
+/// stop still stands. A stop that cannot be checked or sent stays held and is tried next tick.
+fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
+    if config.dry_run {
+        return;
+    }
+    let now = now_ms();
+    for held in state.take_due_held(now - HOUR_MS) {
+        let wake = &held.wake;
+        let kind = wake.kind.as_str();
+        if now - held.event_ms > HELD_GIVE_UP_MS {
+            log!("cap thread={} gave up on held {kind}", wake.thread_id);
+            state.count_today(now).send_failed += 1;
+            continue;
+        }
+        let thread = match mcp.thread_state(&wake.thread_id) {
+            Ok(thread) => thread,
+            Err(why) => {
+                log!(
+                    "cap thread={} held {kind} will retry: {why}",
+                    wake.thread_id
+                );
+                state.held.push(held);
+                continue;
+            }
+        };
+        if !held_still_stands(wake, thread.run_count, thread.pending_request_count) {
+            log!("cap thread={} dropped stale held {kind}", wake.thread_id);
+            continue;
+        }
+        log!("cap thread={} flush held {kind}", wake.thread_id);
+        let (send_id, text) = (wake.send_id.clone(), wake.text.clone());
+        if let Err(why) = send_wake(mcp, state, wake, held.event_ms, send_id, &text, false) {
+            log!(
+                "cap thread={} held {kind} send failed: {why}",
+                wake.thread_id
+            );
+            state.held.push(held);
+        }
     }
 }
 
@@ -340,7 +406,7 @@ fn give_up_or_retry(
     true
 }
 
-fn record(wake: &Wake, send_id: String, event: &Event, sent_ms: i64, notice: bool) -> WakeRecord {
+fn record(wake: &Wake, send_id: String, event_ms: i64, sent_ms: i64, notice: bool) -> WakeRecord {
     WakeRecord {
         send_id,
         thread_id: wake.thread_id.clone(),
@@ -351,7 +417,7 @@ fn record(wake: &Wake, send_id: String, event: &Event, sent_ms: i64, notice: boo
             .as_deref()
             .and_then(|r| decide::run_ordinal(r).parse().ok()),
         request_id: wake.request_id.clone(),
-        event_ms: event.occurred_at_ms,
+        event_ms,
         sent_ms,
         notice,
         acted: notice.then_some(false),
