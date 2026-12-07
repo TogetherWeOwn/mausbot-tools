@@ -393,6 +393,31 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_archived_or_snoozed_thread_that_stopped_still_wakes_its_driver() {
+        for snapshot in [
+            Snapshot {
+                settled: true,
+                ..driven_by("worker-b")
+            },
+            Snapshot {
+                archived: true,
+                ..driven_by("worker-b")
+            },
+            Snapshot {
+                snoozed: true,
+                ..driven_by("worker-b")
+            },
+        ] {
+            let wake = wake_of(decide(&settled(Outcome::Completed), &snapshot, &routes()));
+            assert_eq!(
+                (wake.kind, wake.bot.as_str()),
+                (WakeKind::Parked, "bot-b"),
+                "{snapshot:?}"
+            );
+        }
+    }
+
+    #[test]
     fn completed_and_parked_wakes_the_lead() {
         let wake = wake_of(decide(&settled(Outcome::Completed), &parked(), &routes()));
         assert_eq!(wake.kind, WakeKind::Parked);
