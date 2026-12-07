@@ -1,4 +1,5 @@
-//! The only module that talks to T3. Read-only: `events/poll` plus `t3_thread_read`.
+//! The only module that talks to T3. Read-only: `events/poll`, `t3_thread_read` and
+//! `list_thread_pull_requests`. A read from outside a thread acknowledges nothing in T3.
 //!
 //! T3 serves the MCP Events extension on the stateless protocol revision `2026-07-28`. Every
 //! request carries the revision in a header and in `_meta`, plus an `Mcp-Method` header, and an
@@ -9,7 +10,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::clock::parse_iso_ms;
-use crate::decide::{Driver, Event, EventKind, InputKind, Outcome, Snapshot};
+use crate::decide::{
+    Driver, Event, EventKind, InputKind, LAST_MESSAGE_CHARS, MAX_PULL_REQUESTS, Outcome, PrState,
+    PullRequest, Snapshot,
+};
 
 const PROTOCOL: &str = "2026-07-28";
 
@@ -46,6 +50,31 @@ pub struct Poll {
 }
 
 /// Header fields of a thread, for the follow-up check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveThread {
+    pub thread_id: String,
+    pub project_id: String,
+    pub item_count: u64,
+}
+
+/// A card that blocks a run until a person answers it in T3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub item_id: String,
+    pub kind: String,
+    pub label: String,
+    pub run_id: String,
+    pub updated_ms: Option<i64>,
+}
+
+/// Card types that wait for a person and that `pendingRequestCount` and the events feed miss.
+const CARD_TYPES: [&str; 4] = [
+    "secret_request",
+    "link_request",
+    "handoff_request",
+    "feedback_request",
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ThreadState {
     pub title: String,
@@ -117,29 +146,95 @@ impl Mcp {
             .ok_or_else(|| McpError::Failed("events/poll: no cursor in result".into()))
     }
 
-    fn read_thread(&self, args: Value) -> Result<Value, McpError> {
+    fn call_tool(&self, tool: &str, args: Value) -> Result<Value, McpError> {
         let result = self.rpc(
             "tools/call",
-            Some("t3_thread_read"),
-            json!({"name": "t3_thread_read", "arguments": args}),
+            Some(tool),
+            json!({"name": tool, "arguments": args}),
         )?;
         let text = result
             .pointer("/content/0/text")
             .and_then(Value::as_str)
-            .ok_or_else(|| McpError::Failed("t3_thread_read: no text content".into()))?;
+            .ok_or_else(|| McpError::Failed(format!("{tool}: no text content")))?;
         if result.get("isError") == Some(&Value::Bool(true)) {
-            return Err(McpError::Failed(format!(
-                "t3_thread_read: {}",
-                truncate(text, 200)
-            )));
+            return Err(McpError::Failed(format!("{tool}: {}", truncate(text, 200))));
         }
-        serde_json::from_str(text).map_err(|e| McpError::Failed(format!("t3_thread_read: {e}")))
+        serde_json::from_str(text).map_err(|e| McpError::Failed(format!("{tool}: {e}")))
     }
 
-    /// Reads the thread header: what is still running or awaited on the thread right now.
-    pub fn snapshot(&self, thread_id: &str) -> Result<Snapshot, McpError> {
-        let page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 1, "maxCharsPerItem": 1, "runLimit": 1}))?;
-        Ok(header_snapshot(&page))
+    fn read_thread(&self, args: Value) -> Result<Value, McpError> {
+        self.call_tool("t3_thread_read", args)
+    }
+
+    /// Reads the thread header (what is still running or awaited right now), its title, and the
+    /// stopped run's last assistant message.
+    pub fn snapshot(&self, thread_id: &str, run_id: &str) -> Result<Snapshot, McpError> {
+        let page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
+        let mut snapshot = header_snapshot(&page);
+        snapshot.facts.title = title_of(&page);
+        snapshot.facts.last_message = last_message(&page, run_id);
+        Ok(snapshot)
+    }
+
+    /// The error text of a failed run, from its `error` item in the activity view.
+    pub fn run_error(&self, thread_id: &str, run_id: &str) -> Result<Option<String>, McpError> {
+        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 600, "runLimit": 1}))?;
+        Ok(newest_item(&page, |item| {
+            item_is(item, "error") && item.get("runId").and_then(Value::as_str) == Some(run_id)
+        })
+        .and_then(item_text))
+    }
+
+    /// The thread title and the newest question or approval request in its activity view.
+    pub fn request(
+        &self,
+        thread_id: &str,
+        kind: &InputKind,
+    ) -> Result<(String, Option<String>), McpError> {
+        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 1_000, "runLimit": 1}))?;
+        let request = match kind {
+            InputKind::Approval => {
+                newest_item(&page, |item| item_is(item, "approval_request")).and_then(item_text)
+            }
+            InputKind::Card { .. } => None,
+            _ => newest_item(&page, |item| item_is(item, "user_input_request"))
+                .and_then(item_text)
+                .map(|text| questions_text(&text)),
+        };
+        Ok((title_of(&page), request))
+    }
+
+    /// Top-level threads with a run in flight, and how many items each has. Live statuses take
+    /// T3's fast path, so this stays cheap to call every tick.
+    pub fn live_threads(&self) -> Result<Vec<LiveThread>, McpError> {
+        let mut threads = Vec::new();
+        let mut cursor: Option<Value> = None;
+        for _ in 0..20 {
+            let mut args =
+                json!({"allProjects": true, "statuses": ["running", "waiting"], "limit": 100});
+            if let Some(cursor) = cursor.take() {
+                args["cursor"] = cursor;
+            }
+            let page = self.call_tool("t3_thread_list", args)?;
+            threads.extend(parse_live_threads(&page));
+            match page.get("nextCursor") {
+                Some(next) if !next.is_null() => cursor = Some(next.clone()),
+                _ => break,
+            }
+        }
+        Ok(threads)
+    }
+
+    /// The cards a person must answer that the thread's newest activity shows still waiting.
+    pub fn waiting_cards(&self, thread_id: &str) -> Result<Vec<Card>, McpError> {
+        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 10, "maxCharsPerItem": 200, "runLimit": 1}))?;
+        Ok(parse_waiting_cards(&page))
+    }
+
+    /// The thread's pull requests with T3's last known state, open ones first.
+    pub fn pull_requests(&self, thread_id: &str) -> Result<Vec<PullRequest>, McpError> {
+        let list = self.call_tool("list_thread_pull_requests", json!({"threadId": thread_id}))?;
+        Ok(parse_pull_requests(&list))
     }
 
     pub fn driver(&self, thread_id: &str) -> Result<Option<Driver>, McpError> {
@@ -324,6 +419,149 @@ fn valid_conversation_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn parse_live_threads(page: &Value) -> Vec<LiveThread> {
+    page.get("threads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|thread| {
+            thread.get("relationshipToParent").and_then(Value::as_str) != Some("subagent")
+        })
+        .filter_map(|thread| {
+            Some(LiveThread {
+                thread_id: thread.get("threadId")?.as_str()?.to_owned(),
+                project_id: thread
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                item_count: thread.get("itemCount")?.as_u64()?,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_waiting_cards(page: &Value) -> Vec<Card> {
+    page.get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            CARD_TYPES.iter().any(|kind| item_is(item, kind))
+                && item.get("status").and_then(Value::as_str) == Some("waiting")
+        })
+        .filter_map(|item| {
+            let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+            Some(Card {
+                item_id: text("itemId")?,
+                kind: text("type")?,
+                label: text("title").unwrap_or_default(),
+                run_id: text("runId").unwrap_or_default(),
+                updated_ms: text("updatedAt").and_then(|t| parse_iso_ms(&t)),
+            })
+        })
+        .collect()
+}
+
+fn title_of(page: &Value) -> String {
+    page.pointer("/thread/title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn item_is(item: &Value, kind: &str) -> bool {
+    item.get("type").and_then(Value::as_str) == Some(kind)
+}
+
+/// Items come newest first.
+fn newest_item(page: &Value, wanted: impl Fn(&Value) -> bool) -> Option<&Value> {
+    page.get("items")?
+        .as_array()?
+        .iter()
+        .find(|item| wanted(item))
+}
+
+/// The item's text, `…`-ended when T3 cut it.
+fn item_text(item: &Value) -> Option<String> {
+    let text = item.get("text")?.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let cut = item.get("textTruncated") == Some(&Value::Bool(true));
+    Some(if cut {
+        format!("{text}…")
+    } else {
+        text.to_owned()
+    })
+}
+
+/// The newest assistant message of the stopped run; T3 may have added a message since.
+fn last_message(page: &Value, run_id: &str) -> Option<String> {
+    newest_item(page, |item| {
+        item_is(item, "assistant_message")
+            && item.get("runId").and_then(Value::as_str) == Some(run_id)
+    })
+    .and_then(item_text)
+}
+
+/// A `user_input_request` item's text is the JSON of its questions; each becomes
+/// `<question> [<option> | <option>]`. Anything else is passed on as it is.
+fn questions_text(text: &str) -> String {
+    let Ok(Value::Array(questions)) = serde_json::from_str::<Value>(text) else {
+        return text.to_owned();
+    };
+    let lines: Vec<String> = questions
+        .iter()
+        .filter_map(|q| {
+            let question = q.get("question").and_then(Value::as_str)?;
+            let options: Vec<&str> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.get("label").and_then(Value::as_str))
+                .collect();
+            Some(if options.is_empty() {
+                question.to_owned()
+            } else {
+                format!("{question} [{}]", options.join(" | "))
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        text.to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub fn parse_pull_requests(list: &Value) -> Vec<PullRequest> {
+    let mut prs: Vec<PullRequest> = list
+        .get("pullRequests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pr| {
+            Some(PullRequest {
+                repository: pr.get("repository")?.as_str()?.to_owned(),
+                number: pr.get("number")?.as_u64()?,
+                state: match pr.get("state").and_then(Value::as_str) {
+                    Some("open") if pr.get("isDraft") == Some(&Value::Bool(true)) => PrState::Draft,
+                    Some("open") => PrState::Open,
+                    Some("merged") => PrState::Merged,
+                    Some("closed") => PrState::Closed,
+                    _ => PrState::Unknown,
+                },
+                checks: None,
+            })
+        })
+        .collect();
+    prs.sort_by_key(|pr| !matches!(pr.state, PrState::Open | PrState::Draft | PrState::Unknown));
+    prs.truncate(MAX_PULL_REQUESTS);
+    prs
+}
+
 fn header_snapshot(page: &Value) -> Snapshot {
     let thread = page.get("thread").unwrap_or(&Value::Null);
     let flag = |key: &str| thread.get(key).and_then(Value::as_bool).unwrap_or(false);
@@ -351,6 +589,7 @@ fn header_snapshot(page: &Value) -> Snapshot {
                     .any(|pr| pr.get("watching") == Some(&Value::Bool(true)))
             }),
         driver: None,
+        facts: Default::default(),
     }
 }
 
@@ -586,5 +825,78 @@ mod tests {
         let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         assert!(parse_body(body).is_some());
         assert!(parse_body("not json").is_none());
+    }
+    #[test]
+    fn the_last_message_is_the_stopped_runs_newest_assistant_message() {
+        let items = json!([
+            {"type": "user_message", "runId": "r8", "text": "next task"},
+            {"type": "assistant_message", "runId": "r7", "text": "Done. PR #4 merged.", "textTruncated": false},
+            {"type": "assistant_message", "runId": "r7", "text": "Working on it", "textTruncated": false},
+        ]);
+        assert_eq!(
+            last_message(&page(items, false), "r7").as_deref(),
+            Some("Done. PR #4 merged.")
+        );
+        let cut = json!([{"type": "assistant_message", "runId": "r7", "text": "Long", "textTruncated": true}]);
+        assert_eq!(
+            last_message(&page(cut, false), "r7").as_deref(),
+            Some("Long…")
+        );
+        assert_eq!(last_message(&page(json!([]), false), "r7"), None);
+    }
+
+    #[test]
+    fn a_question_item_becomes_its_questions_and_options() {
+        let text = r#"[{"id":"q1","header":"Plan","question":"A or B?","options":[{"label":"A"},{"label":"B"}]},{"id":"q2","question":"Why?"}]"#;
+        assert_eq!(questions_text(text), "A or B? [A | B]\nWhy?");
+        assert_eq!(questions_text("plain text"), "plain text");
+    }
+
+    #[test]
+    fn pull_requests_list_open_ones_first_and_at_most_three() {
+        let pr = |number: u64, state: &str| json!({"repository": "org/repo", "number": number, "state": state, "isDraft": false});
+        let list = json!({"pullRequests": [pr(1, "merged"), pr(2, "closed"), pr(3, "open"), pr(4, "merged"), {"repository": "org/repo", "number": 5, "state": "open", "isDraft": true}]});
+        let prs = parse_pull_requests(&list);
+        let seen: Vec<(u64, PrState)> = prs.iter().map(|pr| (pr.number, pr.state)).collect();
+        assert_eq!(
+            seen,
+            [
+                (3, PrState::Open),
+                (5, PrState::Draft),
+                (1, PrState::Merged)
+            ]
+        );
+    }
+    #[test]
+    fn only_cards_still_waiting_count_and_live_lists_skip_subagents() {
+        let page = json!({"items": [
+            {"type": "secret_request", "status": "waiting", "itemId": "turn-item:secret-request:a", "title": "Prod key", "runId": "r9", "updatedAt": "2026-12-07T20:14:59.000Z", "text": "Asked the user for Prod key: pending."},
+            {"type": "secret_request", "status": "cancelled", "itemId": "turn-item:secret-request:b", "title": "Old key", "runId": "r8"},
+            {"type": "link_request", "status": "waiting", "itemId": "turn-item:link:c", "title": "Link", "runId": "r9"},
+            {"type": "command_execution", "status": "waiting", "itemId": "x", "runId": "r9"},
+        ]});
+        let cards = parse_waiting_cards(&page);
+        let seen: Vec<(&str, &str)> = cards
+            .iter()
+            .map(|c| (c.kind.as_str(), c.label.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [("secret_request", "Prod key"), ("link_request", "Link")]
+        );
+        assert_eq!(
+            cards[0].updated_ms,
+            parse_iso_ms("2026-12-07T20:14:59.000Z")
+        );
+        let list = json!({"threads": [
+            {"threadId": "t1", "projectId": "p", "itemCount": 300, "relationshipToParent": null},
+            {"threadId": "t2", "projectId": "p", "itemCount": 5, "relationshipToParent": "subagent"},
+            {"threadId": "t3", "projectId": "p", "itemCount": 9, "relationshipToParent": "fork"},
+        ]});
+        let ids: Vec<String> = parse_live_threads(&list)
+            .into_iter()
+            .map(|t| t.thread_id)
+            .collect();
+        assert_eq!(ids, ["t1", "t3"]);
     }
 }

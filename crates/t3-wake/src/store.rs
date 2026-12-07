@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{day_end_ms, day_of};
-use crate::decide::{Cap, Wake, cap};
+use crate::decide::{Cap, Wake, WakeKind, cap};
 
 /// A wake counts as "followed by an action" if the thread moved on within this window.
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
@@ -40,6 +40,44 @@ pub struct HeldWake {
     pub event_ms: i64,
 }
 
+/// How long the first stop for a conversation waits, counted from the stop itself, for others to
+/// join it in one message. A question or an approval never waits: it goes out at once and takes
+/// whatever is waiting for its conversation along.
+pub const BUNDLE_MS: i64 = 60_000;
+/// At most this many wakes go into one message; the rest go in the next one.
+pub const BUNDLE_MAX: usize = 10;
+
+/// A decided wake waiting to go out, alone or with others for the same conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Queued {
+    pub wake: Wake,
+    pub event_ms: i64,
+    /// A cap notice standing in for the stop.
+    pub notice: bool,
+    /// Failed sends so far.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The message id it was first tried under. A retry resends exactly that message, so the
+    /// receiver's send-id check can drop a copy that already arrived.
+    #[serde(default)]
+    pub sent_as: Option<String>,
+}
+
+impl Queued {
+    /// The conversation it goes to: the driver's, else the one t3-wake keeps for the bot and thread.
+    pub fn destination(&self) -> (&str, String) {
+        let conversation = match &self.wake.conversation {
+            Some(id) => format!("conversation:{id}"),
+            None => format!("thread:{}", self.wake.thread_id),
+        };
+        (&self.wake.bot, conversation)
+    }
+
+    fn urgent(&self) -> bool {
+        matches!(self.wake.kind, WakeKind::Question | WakeKind::Approval)
+    }
+}
+
 /// The small conversation t3-wake made for one thread of one bot, reused for every later wake.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
@@ -67,6 +105,8 @@ pub struct State {
     pub conversations: Vec<Conversation>,
     #[serde(default)]
     pub held: Vec<HeldWake>,
+    #[serde(default)]
+    pub outbox: Vec<Queued>,
 }
 
 impl State {
@@ -93,11 +133,64 @@ impl State {
         self.counts.entry(day_of(now_ms)).or_default()
     }
 
+    /// Messages sent for the thread since `since_ms`, plus those still waiting in the outbox.
     pub fn wakes_for_thread_since(&self, thread_id: &str, since_ms: i64) -> usize {
-        self.wakes
+        let sent = self
+            .wakes
             .iter()
             .filter(|w| w.thread_id == thread_id && w.sent_ms >= since_ms)
+            .count();
+        sent + self
+            .outbox
+            .iter()
+            .filter(|q| q.wake.thread_id == thread_id)
             .count()
+    }
+
+    pub fn queue(&mut self, queued: Queued) {
+        self.outbox.push(queued);
+    }
+
+    /// Removes and returns the wakes that go out now, one batch per conversation, oldest first. A
+    /// conversation is due once its oldest stop is `BUNDLE_MS` old or it has a question or approval.
+    pub fn take_due(&mut self, now_ms: i64) -> Vec<Vec<Queued>> {
+        let mut batches: Vec<Vec<Queued>> = Vec::new();
+        for queued in std::mem::take(&mut self.outbox) {
+            match batches.iter_mut().find(|batch| {
+                batch[0].destination() == queued.destination() && batch[0].sent_as == queued.sent_as
+            }) {
+                Some(batch) => batch.push(queued),
+                None => batches.push(vec![queued]),
+            }
+        }
+        let mut due = Vec::new();
+        for mut batch in batches {
+            batch.sort_by_key(|q| q.event_ms);
+            if batch[0].sent_as.is_some() {
+                due.push(batch);
+            } else if batch.iter().any(Queued::urgent) || now_ms - batch[0].event_ms >= BUNDLE_MS {
+                let rest = batch.split_off(batch.len().min(BUNDLE_MAX));
+                self.outbox.extend(rest);
+                due.push(batch);
+            } else {
+                self.outbox.extend(batch);
+            }
+        }
+        due
+    }
+
+    /// Milliseconds until the next batch is due, if anything is waiting.
+    pub fn next_due_in(&self, now_ms: i64) -> Option<i64> {
+        self.outbox
+            .iter()
+            .map(|q| {
+                if q.urgent() {
+                    0
+                } else {
+                    (q.event_ms + BUNDLE_MS - now_ms).max(0)
+                }
+            })
+            .min()
     }
 
     /// Records a sent message. A newer send for the thread replaces whatever the cap was holding.
@@ -151,8 +244,10 @@ impl State {
         }
     }
 
+    /// Sent, or waiting in the outbox to be sent.
     pub fn already_sent(&self, send_id: &str) -> bool {
         self.wakes.iter().any(|w| w.send_id == send_id)
+            || self.outbox.iter().any(|q| q.wake.send_id == send_id)
     }
 }
 
@@ -430,5 +525,108 @@ mod tests {
     fn missing_state_file_is_a_fresh_start() {
         let state = State::load(Path::new("/nonexistent/t3-wake/state.json")).unwrap();
         assert!(state.cursors.is_empty() && state.wakes.is_empty());
+    }
+    fn queued(
+        thread: &str,
+        conversation: Option<&str>,
+        kind: crate::decide::WakeKind,
+        event_ms: i64,
+    ) -> Queued {
+        Queued {
+            wake: Wake {
+                kind,
+                conversation: conversation.map(str::to_owned),
+                send_id: format!("send-{thread}-{event_ms}"),
+                ..held_wake(thread, 1)
+            },
+            event_ms,
+            notice: false,
+            attempts: 0,
+            sent_as: None,
+        }
+    }
+
+    #[test]
+    fn stops_for_one_conversation_within_a_minute_go_out_as_one_message() {
+        use crate::decide::WakeKind::{Failed, Parked};
+        let mut state = State::default();
+        state.queue(queued("t1", Some("conv-1"), Parked, 0));
+        state.queue(queued("t2", Some("conv-1"), Failed, 20_000));
+        state.queue(queued("t3", None, Parked, 10_000));
+        assert!(
+            state.take_due(BUNDLE_MS - 1).is_empty(),
+            "nothing is a minute old yet"
+        );
+        assert_eq!(state.next_due_in(30_000), Some(BUNDLE_MS - 30_000));
+        let due = state.take_due(BUNDLE_MS);
+        assert_eq!(due.len(), 1);
+        let threads: Vec<&str> = due[0].iter().map(|q| q.wake.thread_id.as_str()).collect();
+        assert_eq!(threads, ["t1", "t2"], "same conversation, oldest first");
+        assert_eq!(
+            state.outbox.len(),
+            1,
+            "another conversation keeps its own minute"
+        );
+        assert_eq!(state.take_due(BUNDLE_MS + 10_000).len(), 1);
+        assert!(state.outbox.is_empty());
+    }
+
+    #[test]
+    fn a_question_goes_out_at_once_and_takes_what_waits_for_its_conversation() {
+        use crate::decide::WakeKind::{Parked, Question};
+        let mut state = State::default();
+        state.queue(queued("t1", Some("conv-1"), Parked, 1_000));
+        state.queue(queued("t2", Some("conv-1"), Question, 2_000));
+        assert_eq!(state.next_due_in(2_000), Some(0));
+        let due = state.take_due(2_000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].len(), 2);
+        assert!(state.outbox.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_wake_counts_toward_the_cap_blocks_a_repeat_and_survives_a_restart() {
+        use crate::decide::WakeKind::Parked;
+        let mut state = State::default();
+        state.queue(queued("t1", Some("conv-1"), Parked, 1_000));
+        assert_eq!(state.wakes_for_thread_since("t1", 0), 1);
+        assert!(state.already_sent("send-t1-1000"));
+        let dir = std::env::temp_dir().join(format!("t3-wake-outbox-{}", std::process::id()));
+        let path = dir.join("state.json");
+        state.save(&path, 2_000).unwrap();
+        assert_eq!(State::load(&path).unwrap().outbox, state.outbox);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_message_carries_at_most_bundle_max_wakes() {
+        use crate::decide::WakeKind::Parked;
+        let mut state = State::default();
+        for n in 0..(BUNDLE_MAX as i64 + 2) {
+            state.queue(queued(&format!("t{n}"), Some("conv-1"), Parked, n));
+        }
+        let due = state.take_due(BUNDLE_MS + 100);
+        assert_eq!(due[0].len(), BUNDLE_MAX);
+        assert_eq!(state.take_due(BUNDLE_MS + 100)[0].len(), 2);
+    }
+
+    #[test]
+    fn a_retry_resends_the_same_message_and_a_newer_stop_waits_for_the_next() {
+        use crate::decide::WakeKind::Parked;
+        let mut state = State::default();
+        state.queue(queued("t1", Some("conv-1"), Parked, 0));
+        state.queue(queued("t2", Some("conv-1"), Parked, 1_000));
+        let mut tried = state.take_due(BUNDLE_MS + 1_000).remove(0);
+        for q in &mut tried {
+            q.sent_as = Some("bundle-1".into());
+        }
+        state.outbox.extend(tried);
+        state.queue(queued("t3", Some("conv-1"), Parked, 0));
+        let due = state.take_due(BUNDLE_MS + 2_000);
+        let threads: Vec<Vec<&str>> = due
+            .iter()
+            .map(|b| b.iter().map(|q| q.wake.thread_id.as_str()).collect())
+            .collect();
+        assert_eq!(threads, [vec!["t1", "t2"], vec!["t3"]]);
     }
 }

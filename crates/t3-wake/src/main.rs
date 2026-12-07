@@ -4,8 +4,10 @@
 //! hear about each event, and sends one message with `openmausbot send`. It runs no model, never
 //! sends to a thread, and never nudges: a stop is reported once (the send id makes a repeat a no-op).
 
+mod cli;
 mod clock;
 mod decide;
+mod github;
 mod mcp;
 mod openmausbot;
 mod store;
@@ -17,16 +19,17 @@ use std::{env, fs, thread};
 
 use clock::{day_of, format_iso, now_ms};
 use decide::{
-    Cap, Decision, Event, EventKind, Routes, Skip, Snapshot, Via, Wake, WakeKind, cap, cap_notice,
-    decide, held_still_stands,
+    Cap, Decision, Event, EventKind, Facts, InputKind, Outcome, Routes, Skip, Snapshot, Via, Wake,
+    WakeKind, bundle_send_id, bundle_text, cap, cap_notice, decide, held_still_stands,
 };
 use mcp::{Mcp, McpError};
 use openmausbot::Task;
-use store::{FOLLOWUP_MS, State, WakeRecord, days_to_log, summarize};
+use store::{FOLLOWUP_MS, Queued, State, WakeRecord, days_to_log, summarize};
 
+// Questions first: a settled run's facts can take seconds to read, and a question must not wait.
 const STREAMS: [&str; 3] = [
-    "thread.run_settled",
     "thread.needs_input",
+    "thread.run_settled",
     "thread.input_resolved",
 ];
 /// A send that keeps failing is given up after this many ticks, so one bad event cannot block the feed.
@@ -90,6 +93,7 @@ fn run() -> Result<(), String> {
     let mut routes = config.routes()?;
     let mut attempts: HashMap<String, u32> = HashMap::new();
     let mut decided: HashSet<String> = HashSet::new();
+    let mut quiet: HashMap<String, Quiet> = HashMap::new();
     log!(
         "start url={} dry_run={} routes={} default={}",
         config.url,
@@ -108,7 +112,6 @@ fn run() -> Result<(), String> {
         let mut next_poll_ms = 30_000;
         for stream in STREAMS {
             match drain(
-                &config,
                 &mcp,
                 &routes,
                 &mut state,
@@ -116,7 +119,10 @@ fn run() -> Result<(), String> {
                 &mut decided,
                 stream,
             ) {
-                Ok(ms) => next_poll_ms = next_poll_ms.min(ms),
+                Ok(ms) => {
+                    next_poll_ms = next_poll_ms.min(ms);
+                    flush_outbox(&config, &mcp, &mut state);
+                }
                 Err(McpError::Unauthorized) => {
                     log!("T3 rejected the token (401)");
                     alert_auth(&config, &routes, &mut state);
@@ -129,7 +135,13 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        match scan_cards(&mcp, &routes, &mut state, &mut attempts, &mut quiet) {
+            Ok(()) => {}
+            Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state),
+            Err(why) => log!("card scan failed: {why}"),
+        }
         flush_held(&config, &mcp, &mut state);
+        flush_outbox(&config, &mcp, &mut state);
         follow_up(&mcp, &mut state);
         report_days(&mut state);
         let now = now_ms();
@@ -140,13 +152,85 @@ fn run() -> Result<(), String> {
         if config.once {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(next_poll_ms.clamp(5_000, 120_000)));
+        let next_send_ms = state
+            .next_due_in(now_ms())
+            .map_or(u64::MAX, |ms| u64::try_from(ms).unwrap_or(0));
+        thread::sleep(Duration::from_millis(
+            next_poll_ms.min(next_send_ms).clamp(5_000, 120_000),
+        ));
     }
+}
+
+/// A live thread's item count at the last tick, and whether its activity was read at that count.
+struct Quiet {
+    item_count: u64,
+    read: bool,
+}
+
+/// Finds runs that wait on a card a person must answer (a secret, a link, a handoff, feedback).
+/// T3 sends no event for those and counts them in no pending request, so each tick lists live
+/// threads and reads the newest activity of a thread once its item count has held still for a
+/// tick: a run waiting on a card adds nothing until it is answered.
+fn scan_cards(
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    attempts: &mut HashMap<String, u32>,
+    quiet: &mut HashMap<String, Quiet>,
+) -> Result<(), McpError> {
+    let live = mcp.live_threads()?;
+    quiet.retain(|id, _| live.iter().any(|thread| &thread.thread_id == id));
+    for thread in live {
+        let seen = quiet.entry(thread.thread_id.clone()).or_insert(Quiet {
+            item_count: u64::MAX,
+            read: false,
+        });
+        if seen.item_count != thread.item_count {
+            *seen = Quiet {
+                item_count: thread.item_count,
+                read: false,
+            };
+            continue;
+        }
+        if seen.read {
+            continue;
+        }
+        let cards = match mcp.waiting_cards(&thread.thread_id) {
+            Ok(cards) => cards,
+            Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+            Err(why) => {
+                log!("cards thread={} unreadable: {why}", thread.thread_id);
+                continue;
+            }
+        };
+        let mut done = true;
+        for card in cards {
+            let event = Event {
+                id: card.item_id.clone(),
+                kind: EventKind::NeedsInput {
+                    request_id: card.item_id,
+                    kind: InputKind::Card {
+                        kind: card.kind,
+                        label: card.label,
+                        run_id: card.run_id,
+                    },
+                },
+                thread_id: thread.thread_id.clone(),
+                project_id: thread.project_id.clone(),
+                occurred_at_ms: card.updated_ms.unwrap_or_else(now_ms),
+                is_subagent_child: false,
+            };
+            done &= handle(mcp, routes, state, attempts, &event)?;
+        }
+        if let Some(seen) = quiet.get_mut(&thread.thread_id) {
+            seen.read = done;
+        }
+    }
+    Ok(())
 }
 
 /// Polls one stream until it is empty. The cursor only moves after every event in a batch is done.
 fn drain(
-    config: &Config,
     mcp: &Mcp,
     routes: &Routes,
     state: &mut State,
@@ -165,7 +249,7 @@ fn drain(
         }
         state.count_today(now).malformed += u32::try_from(poll.malformed).unwrap_or(u32::MAX);
         let done = run_batch(&poll.events, decided, |event| {
-            handle(config, mcp, routes, state, attempts, event)
+            handle(mcp, routes, state, attempts, event)
         })?;
         if !done {
             return Ok(next_poll_ms);
@@ -214,7 +298,6 @@ fn run_batch(
 
 /// `Ok(true)`: done with this event. `Ok(false)`: try the whole batch again next tick.
 fn handle(
-    config: &Config,
     mcp: &Mcp,
     routes: &Routes,
     state: &mut State,
@@ -230,12 +313,19 @@ fn handle(
         return Ok(false);
     }
     let mut snapshot = match &event.kind {
-        EventKind::RunSettled { outcome, .. }
+        EventKind::RunSettled { run_id, outcome }
             if !event.is_subagent_child && wants_snapshot(outcome) =>
         {
-            match mcp.snapshot(&event.thread_id) {
+            match mcp.snapshot(&event.thread_id, run_id) {
                 Ok(snapshot) => snapshot,
                 Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+                Err(why) if *outcome == Outcome::Failed => {
+                    log!(
+                        "facts thread={} snapshot unavailable: {why}",
+                        event.thread_id
+                    );
+                    Snapshot::default()
+                }
                 Err(why) => {
                     return Ok(give_up_or_retry(
                         state,
@@ -258,24 +348,23 @@ fn handle(
         }
     }
     let mut decision = decide(event, &snapshot, routes);
-    let reads_driver = !routes.bots.is_empty()
-        && matches!(&decision, Decision::Wake(wake) if wake.kind != WakeKind::Approval);
-    if reads_driver {
-        match mcp.driver(&event.thread_id) {
-            Ok(driver) => {
-                snapshot.driver = driver;
-                decision = decide(event, &snapshot, routes);
-            }
-            Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
-            Err(why) => {
-                return Ok(give_up_or_retry(
-                    state,
-                    attempts,
-                    event,
-                    &format!("driver: {why}"),
-                ));
+    if let Decision::Wake(wake) = &decision {
+        if !routes.bots.is_empty() && wake.kind != WakeKind::Approval {
+            match mcp.driver(&event.thread_id) {
+                Ok(driver) => snapshot.driver = driver,
+                Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+                Err(why) => {
+                    return Ok(give_up_or_retry(
+                        state,
+                        attempts,
+                        event,
+                        &format!("driver: {why}"),
+                    ));
+                }
             }
         }
+        add_facts(mcp, event, &mut snapshot.facts);
+        decision = decide(event, &snapshot, routes);
     }
     log_decision(event, &decision);
     let Decision::Wake(wake) = decision else {
@@ -294,90 +383,179 @@ fn handle(
     if state.already_sent(&wake.send_id) {
         return Ok(true);
     }
-    let now = now_ms();
-    let (send_id, text, notice) =
-        match cap(state.wakes_for_thread_since(&wake.thread_id, now - HOUR_MS)) {
-            Cap::Send => (wake.send_id.clone(), wake.text.clone(), false),
-            Cap::NoticeOnly => {
-                let (id, text) = cap_notice(&wake.thread_id, now / HOUR_MS);
-                (id, text, true)
-            }
-            Cap::Hold => {
-                log!(
-                    "cap thread={} held {} until the hour window has room",
-                    wake.thread_id,
-                    wake.kind.as_str()
-                );
-                state.hold(wake, event.occurred_at_ms);
-                return Ok(true);
-            }
-        };
-    if config.dry_run {
-        let target = Target::pick(
-            state,
-            &wake.bot,
-            &wake.thread_id,
-            wake.conversation.as_deref(),
-        );
-        log!(
-            "dry-run would send bot={} id={send_id} {}",
-            wake.bot,
-            target.describe()
-        );
-        return Ok(true);
-    }
-    match send_wake(
-        mcp,
-        state,
-        &wake,
-        event.occurred_at_ms,
-        send_id,
-        &text,
-        notice,
-    ) {
-        Ok(()) => {
-            attempts.remove(&event.id);
-            Ok(true)
+    let (wake, notice) = match cap(state.wakes_for_thread_since(&wake.thread_id, now_ms() - HOUR_MS))
+    {
+        Cap::Send => (wake, false),
+        Cap::NoticeOnly => {
+            let (send_id, text) = cap_notice(&wake.thread_id, now_ms() / HOUR_MS, &wake.text);
+            (
+                Wake {
+                    send_id,
+                    text,
+                    ..wake
+                },
+                true,
+            )
         }
-        Err(why) => Ok(give_up_or_retry(
-            state,
-            attempts,
-            event,
-            &format!("send: {why}"),
-        )),
+        Cap::Hold => {
+            log!(
+                "cap thread={} held {} until the hour window has room",
+                wake.thread_id,
+                wake.kind.as_str()
+            );
+            state.hold(wake, event.occurred_at_ms);
+            return Ok(true);
+        }
+    };
+    attempts.remove(&event.id);
+    state.queue(Queued {
+        wake,
+        event_ms: event.occurred_at_ms,
+        notice,
+        attempts: 0,
+        sent_as: None,
+    });
+    Ok(true)
+}
+
+/// Reads what the wake says beyond the snapshot. A fact that cannot be read is left out and
+/// logged; it never holds a wake back.
+fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
+    let thread = &event.thread_id;
+    let missing = |what: &str, why: &dyn std::fmt::Display| {
+        log!("facts thread={thread} {what} unavailable: {why}");
+    };
+    match &event.kind {
+        EventKind::RunSettled { run_id, outcome } => {
+            if *outcome == Outcome::Failed {
+                match mcp.run_error(thread, run_id) {
+                    Ok(error) => facts.error = error,
+                    Err(why) => missing("error", &why),
+                }
+            }
+            match mcp.pull_requests(thread) {
+                Ok(mut prs) => {
+                    if let Err(why) = github::refresh(&mut prs) {
+                        missing("checks", &why);
+                    }
+                    facts.pull_requests = prs;
+                }
+                Err(why) => missing("pull requests", &why),
+            }
+        }
+        EventKind::NeedsInput {
+            kind: InputKind::Card { run_id, .. },
+            ..
+        } => match mcp.snapshot(thread, run_id) {
+            Ok(snapshot) => *facts = snapshot.facts,
+            Err(why) => missing("last message", &why),
+        },
+        EventKind::NeedsInput { kind, .. } => match mcp.request(thread, kind) {
+            Ok((title, request)) => {
+                facts.title = title;
+                facts.request = request;
+            }
+            Err(why) => missing("request", &why),
+        },
+        EventKind::InputResolved { .. } => {}
     }
 }
 
-/// Delivers one message for `wake` and records it. A newer send replaces a held stop of the thread.
-fn send_wake(
-    mcp: &Mcp,
-    state: &mut State,
-    wake: &Wake,
-    event_ms: i64,
-    send_id: String,
-    text: &str,
-    notice: bool,
-) -> Result<(), String> {
-    let (conversation, to) = deliver(
-        state,
-        &wake.bot,
-        &wake.thread_id,
-        wake.conversation.as_deref(),
-        &send_id,
-        text,
-        || new_title(mcp, &wake.thread_id),
-    )?;
-    let sent_ms = now_ms();
-    log!(
-        "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={}",
-        if notice { "cap" } else { wake.kind.as_str() },
-        wake.thread_id,
-        wake.bot,
-        wake.via.map_or("approval", Via::as_str),
-        sent_ms - event_ms
-    );
-    state.add_wake(record(wake, send_id, event_ms, sent_ms, notice));
-    Ok(())
+/// Sends each conversation's due wakes as one message. A send that fails is retried next tick,
+/// and given up after `MAX_ATTEMPTS`.
+fn flush_outbox(config: &Config, mcp: &Mcp, state: &mut State) {
+    for mut batch in state.take_due(now_ms()) {
+        let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
+            let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
+            match ids.as_slice() {
+                [one] => (*one).to_owned(),
+                _ => bundle_send_id(&ids),
+            }
+        });
+        let texts: Vec<&str> = batch.iter().map(|q| q.wake.text.as_str()).collect();
+        let text = bundle_text(&texts);
+        let first = batch[0].wake.clone();
+        if config.dry_run {
+            let target = Target::pick(
+                state,
+                &first.bot,
+                &first.thread_id,
+                first.conversation.as_deref(),
+            );
+            log!(
+                "dry-run would send bot={} id={send_id} wakes={} {}",
+                first.bot,
+                batch.len(),
+                target.describe()
+            );
+            continue;
+        }
+        // Saved before the send, so a crash after it resends this message under the same id.
+        for queued in &mut batch {
+            queued.sent_as = Some(send_id.clone());
+        }
+        state.outbox.extend(batch.iter().cloned());
+        if let Err(why) = state.save(&config.state_path, now_ms()) {
+            log!("cannot save state: {why}");
+        }
+        state
+            .outbox
+            .retain(|q| q.sent_as.as_deref() != Some(send_id.as_str()));
+        let sent = deliver(
+            state,
+            &first.bot,
+            &first.thread_id,
+            first.conversation.as_deref(),
+            &send_id,
+            &text,
+            || new_title(mcp, &first.thread_id),
+        );
+        match sent {
+            Ok((conversation, to)) => {
+                let sent_ms = now_ms();
+                for queued in &batch {
+                    let wake = &queued.wake;
+                    log!(
+                        "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={} bundle={}",
+                        if queued.notice {
+                            "cap"
+                        } else {
+                            wake.kind.as_str()
+                        },
+                        wake.thread_id,
+                        wake.bot,
+                        wake.via.map_or("approval", Via::as_str),
+                        sent_ms - queued.event_ms,
+                        batch.len()
+                    );
+                    state.add_wake(record(
+                        wake,
+                        wake.send_id.clone(),
+                        queued.event_ms,
+                        sent_ms,
+                        queued.notice,
+                    ));
+                }
+            }
+            Err(why) => {
+                log!("send bot={} wakes={} failed: {why}", first.bot, batch.len());
+                for queued in &mut batch {
+                    queued.attempts += 1;
+                }
+                let (dead, retry): (Vec<_>, Vec<_>) =
+                    batch.into_iter().partition(|q| q.attempts >= MAX_ATTEMPTS);
+                for queued in dead {
+                    log!(
+                        "giving up on wake kind={} thread={}",
+                        queued.wake.kind.as_str(),
+                        queued.wake.thread_id
+                    );
+                    state.count_today(now_ms()).send_failed += 1;
+                }
+                state.outbox.extend(retry);
+            }
+        }
+    }
 }
 
 /// A held stop is given up on after this long, so one that cannot be sent never lingers.
@@ -409,24 +587,38 @@ fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
                 continue;
             }
         };
-        if !held_still_stands(wake, thread.run_count, thread.pending_request_count) {
+        let stands = match wake.request_id.as_deref() {
+            Some(card) if decide::is_card_request(card) => match mcp.waiting_cards(&wake.thread_id)
+            {
+                Ok(cards) => cards.iter().any(|c| c.item_id == card),
+                Err(why) => {
+                    log!(
+                        "cap thread={} held {kind} will retry: {why}",
+                        wake.thread_id
+                    );
+                    state.held.push(held);
+                    continue;
+                }
+            },
+            _ => held_still_stands(wake, thread.run_count, thread.pending_request_count),
+        };
+        if !stands {
             log!("cap thread={} dropped stale held {kind}", wake.thread_id);
             continue;
         }
         log!("cap thread={} flush held {kind}", wake.thread_id);
-        let (send_id, text) = (wake.send_id.clone(), wake.text.clone());
-        if let Err(why) = send_wake(mcp, state, wake, held.event_ms, send_id, &text, false) {
-            log!(
-                "cap thread={} held {kind} send failed: {why}",
-                wake.thread_id
-            );
-            state.held.push(held);
-        }
+        state.queue(Queued {
+            wake: held.wake,
+            event_ms: held.event_ms,
+            notice: false,
+            attempts: 0,
+            sent_as: None,
+        });
     }
 }
 
-fn wants_snapshot(outcome: &decide::Outcome) -> bool {
-    matches!(outcome, decide::Outcome::Completed)
+fn wants_snapshot(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Completed | Outcome::Failed)
 }
 
 /// `true` once the event is given up on (the caller moves on), `false` to retry next tick.
@@ -476,6 +668,10 @@ fn event_label(event: &Event) -> String {
             "run_settled run={} outcome={outcome:?}",
             decide::run_ordinal(run_id)
         ),
+        EventKind::NeedsInput {
+            request_id,
+            kind: InputKind::Card { kind, .. },
+        } => format!("card={kind} item={request_id}"),
         EventKind::NeedsInput { request_id, kind } => {
             format!("needs_input request={request_id} kind={kind:?}")
         }
