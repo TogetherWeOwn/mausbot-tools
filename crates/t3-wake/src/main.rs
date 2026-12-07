@@ -153,7 +153,12 @@ fn drain(
             state.count_today(now).truncated += 1;
         }
         state.count_today(now).malformed += u32::try_from(poll.malformed).unwrap_or(u32::MAX);
-        for event in &poll.events {
+        let superseded = decide::superseded(&poll.events);
+        for (index, event) in poll.events.iter().enumerate() {
+            if superseded.contains(&index) {
+                log_decision(event, &Decision::Skip(Skip::Superseded));
+                continue;
+            }
             if !handle(config, mcp, routes, state, attempts, event)? {
                 return Ok(next_poll_ms);
             }
