@@ -12,14 +12,20 @@ Wakes the bot that drives a T3 Code thread when the thread stops and nothing ins
 
 | Event | Woken bot |
 |---|---|
-| Run completed, and an outside client (a bot) sent the message that started it | the project's lead (`finished`) |
-| Run completed, not asked for by a bot, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR, not settled, archived or snoozed | the project's lead (`parked`) |
-| Run failed | the project's lead (`failed`) |
-| `user_input` question | the project's lead (`question`) |
+| Run completed, and an outside client (a bot) sent the message that started it | the driver, else the project's lead (`finished`) |
+| Run completed, not asked for by a bot, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR, not settled, archived or snoozed | the driver, else the project's lead (`parked`) |
+| Run failed | the driver, else the project's lead (`failed`) |
+| `user_input` question | the driver, else the project's lead (`question`) |
 | `approval` request | the approval bot (`approval`) |
 | Interrupted, cancelled, subagent child, `input_resolved`, PR-watch runs on watched PRs | no one |
 
+Every row that names a lead falls back to the default bot when the project has none. No route means no wake.
+
 The wake text carries ids, kind and outcome only, never thread text. More than 6 wakes for one thread in an hour become one notice, then silence until the hour ends.
+
+## The driver line
+
+T3 does not say which bot started a thread, so a brief says it. Put a line `driver: <name>` among the first 8 lines of the thread's first message. A slash command or a blank line may come first. t3-wake reads that message, looks the name up in `bots` in `routes.json` without regard to case, and wakes that bot. A name that is not in `bots` is ignored for routing, the wake goes to the lead or default bot, and the log shows `via=unknown_driver`. With `bots` empty, t3-wake does not read the first message.
 
 ## Files (all outside the repo)
 
