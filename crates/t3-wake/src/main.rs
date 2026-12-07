@@ -26,9 +26,10 @@ use mcp::{Mcp, McpError};
 use openmausbot::Task;
 use store::{FOLLOWUP_MS, Queued, State, WakeRecord, days_to_log, summarize};
 
+// Questions first: a settled run's facts can take seconds to read, and a question must not wait.
 const STREAMS: [&str; 3] = [
-    "thread.run_settled",
     "thread.needs_input",
+    "thread.run_settled",
     "thread.input_resolved",
 ];
 /// A send that keeps failing is given up after this many ticks, so one bad event cannot block the feed.
@@ -318,6 +319,13 @@ fn handle(
             match mcp.snapshot(&event.thread_id, run_id) {
                 Ok(snapshot) => snapshot,
                 Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+                Err(why) if *outcome == Outcome::Failed => {
+                    log!(
+                        "facts thread={} snapshot unavailable: {why}",
+                        event.thread_id
+                    );
+                    Snapshot::default()
+                }
                 Err(why) => {
                     return Ok(give_up_or_retry(
                         state,
@@ -405,6 +413,7 @@ fn handle(
         event_ms: event.occurred_at_ms,
         notice,
         attempts: 0,
+        sent_as: None,
     });
     Ok(true)
 }
@@ -456,11 +465,13 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
 /// and given up after `MAX_ATTEMPTS`.
 fn flush_outbox(config: &Config, mcp: &Mcp, state: &mut State) {
     for mut batch in state.take_due(now_ms()) {
-        let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
-        let send_id = match ids.as_slice() {
-            [one] => (*one).to_owned(),
-            _ => bundle_send_id(&ids),
-        };
+        let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
+            let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
+            match ids.as_slice() {
+                [one] => (*one).to_owned(),
+                _ => bundle_send_id(&ids),
+            }
+        });
         let texts: Vec<&str> = batch.iter().map(|q| q.wake.text.as_str()).collect();
         let text = bundle_text(&texts);
         let first = batch[0].wake.clone();
@@ -479,6 +490,17 @@ fn flush_outbox(config: &Config, mcp: &Mcp, state: &mut State) {
             );
             continue;
         }
+        // Saved before the send, so a crash after it resends this message under the same id.
+        for queued in &mut batch {
+            queued.sent_as = Some(send_id.clone());
+        }
+        state.outbox.extend(batch.iter().cloned());
+        if let Err(why) = state.save(&config.state_path, now_ms()) {
+            log!("cannot save state: {why}");
+        }
+        state
+            .outbox
+            .retain(|q| q.sent_as.as_deref() != Some(send_id.as_str()));
         let sent = deliver(
             state,
             &first.bot,
@@ -565,7 +587,22 @@ fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
                 continue;
             }
         };
-        if !held_still_stands(wake, thread.run_count, thread.pending_request_count) {
+        let stands = match wake.request_id.as_deref() {
+            Some(card) if decide::is_card_request(card) => match mcp.waiting_cards(&wake.thread_id)
+            {
+                Ok(cards) => cards.iter().any(|c| c.item_id == card),
+                Err(why) => {
+                    log!(
+                        "cap thread={} held {kind} will retry: {why}",
+                        wake.thread_id
+                    );
+                    state.held.push(held);
+                    continue;
+                }
+            },
+            _ => held_still_stands(wake, thread.run_count, thread.pending_request_count),
+        };
+        if !stands {
             log!("cap thread={} dropped stale held {kind}", wake.thread_id);
             continue;
         }
@@ -575,6 +612,7 @@ fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
             event_ms: held.event_ms,
             notice: false,
             attempts: 0,
+            sent_as: None,
         });
     }
 }

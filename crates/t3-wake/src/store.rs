@@ -57,6 +57,10 @@ pub struct Queued {
     /// Failed sends so far.
     #[serde(default)]
     pub attempts: u32,
+    /// The message id it was first tried under. A retry resends exactly that message, so the
+    /// receiver's send-id check can drop a copy that already arrived.
+    #[serde(default)]
+    pub sent_as: Option<String>,
 }
 
 impl Queued {
@@ -152,10 +156,9 @@ impl State {
     pub fn take_due(&mut self, now_ms: i64) -> Vec<Vec<Queued>> {
         let mut batches: Vec<Vec<Queued>> = Vec::new();
         for queued in std::mem::take(&mut self.outbox) {
-            match batches
-                .iter_mut()
-                .find(|batch| batch[0].destination() == queued.destination())
-            {
+            match batches.iter_mut().find(|batch| {
+                batch[0].destination() == queued.destination() && batch[0].sent_as == queued.sent_as
+            }) {
                 Some(batch) => batch.push(queued),
                 None => batches.push(vec![queued]),
             }
@@ -163,8 +166,9 @@ impl State {
         let mut due = Vec::new();
         for mut batch in batches {
             batch.sort_by_key(|q| q.event_ms);
-            let ready = batch.iter().any(Queued::urgent) || now_ms - batch[0].event_ms >= BUNDLE_MS;
-            if ready {
+            if batch[0].sent_as.is_some() {
+                due.push(batch);
+            } else if batch.iter().any(Queued::urgent) || now_ms - batch[0].event_ms >= BUNDLE_MS {
                 let rest = batch.split_off(batch.len().min(BUNDLE_MAX));
                 self.outbox.extend(rest);
                 due.push(batch);
@@ -538,6 +542,7 @@ mod tests {
             event_ms,
             notice: false,
             attempts: 0,
+            sent_as: None,
         }
     }
 
@@ -603,5 +608,25 @@ mod tests {
         let due = state.take_due(BUNDLE_MS + 100);
         assert_eq!(due[0].len(), BUNDLE_MAX);
         assert_eq!(state.take_due(BUNDLE_MS + 100)[0].len(), 2);
+    }
+
+    #[test]
+    fn a_retry_resends_the_same_message_and_a_newer_stop_waits_for_the_next() {
+        use crate::decide::WakeKind::Parked;
+        let mut state = State::default();
+        state.queue(queued("t1", Some("conv-1"), Parked, 0));
+        state.queue(queued("t2", Some("conv-1"), Parked, 1_000));
+        let mut tried = state.take_due(BUNDLE_MS + 1_000).remove(0);
+        for q in &mut tried {
+            q.sent_as = Some("bundle-1".into());
+        }
+        state.outbox.extend(tried);
+        state.queue(queued("t3", Some("conv-1"), Parked, 0));
+        let due = state.take_due(BUNDLE_MS + 2_000);
+        let threads: Vec<Vec<&str>> = due
+            .iter()
+            .map(|b| b.iter().map(|q| q.wake.thread_id.as_str()).collect())
+            .collect();
+        assert_eq!(threads, [vec!["t1", "t2"], vec!["t3"]]);
     }
 }

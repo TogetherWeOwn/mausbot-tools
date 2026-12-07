@@ -1,25 +1,31 @@
 //! Reads an open pull request's state and checks with `gh pr view`. Read-only; a failure only
 //! leaves the checks out of the wake.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::cli;
 use crate::decide::{Checks, PrState, PullRequest};
 
+/// All `gh` calls for one wake share this, so checks never hold a wake back for long.
+const BUDGET: Duration = Duration::from_secs(8);
+
 /// Fills in the state and checks of each pull request T3 does not already know to be merged or
 /// closed. `owner/name` repositories only, so nothing from T3 can become a `gh` flag.
 pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
+    let deadline = Instant::now() + BUDGET;
+    let mut failed = Vec::new();
     for pr in prs
         .iter_mut()
         .filter(|pr| !matches!(pr.state, PrState::Merged | PrState::Closed))
     {
-        if !valid_repository(&pr.repository) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !valid_repository(&pr.repository) || left.is_zero() {
             continue;
         }
         let number = pr.number.to_string();
-        let stdout = cli::run(
+        let view = cli::run(
             "gh",
             &[
                 "pr",
@@ -30,12 +36,19 @@ pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
                 "--json",
                 "state,isDraft,statusCheckRollup",
             ],
-            Duration::from_secs(20),
-        )?;
-        let view: Value = serde_json::from_str(&stdout).map_err(|e| format!("gh: {e}"))?;
-        (pr.state, pr.checks) = parse_view(&view);
+            left,
+        )
+        .and_then(|stdout| serde_json::from_str::<Value>(&stdout).map_err(|e| format!("gh: {e}")));
+        match view {
+            Ok(view) => (pr.state, pr.checks) = parse_view(&view),
+            Err(why) => failed.push(format!("#{number}: {why}")),
+        }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
 }
 
 fn valid_repository(repository: &str) -> bool {
