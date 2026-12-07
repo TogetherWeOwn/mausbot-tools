@@ -136,27 +136,10 @@ impl Mcp {
         serde_json::from_str(text).map_err(|e| McpError::Failed(format!("t3_thread_read: {e}")))
     }
 
-    /// Reads the thread header and walks back through its messages until it finds the message
-    /// that opened `run_id` (at most four pages of 100).
-    pub fn snapshot(&self, thread_id: &str, run_id: &str) -> Result<Snapshot, McpError> {
-        let mut args = json!({"threadId": thread_id, "view": "messages", "limit": 100, "maxCharsPerItem": 1, "runLimit": 1});
-        let mut snapshot = None;
-        for _ in 0..4 {
-            let page = self.read_thread(args.clone())?;
-            let started = snapshot_from_page(&page, run_id, snapshot.as_ref());
-            let (next, done) = started;
-            snapshot = Some(next);
-            if done {
-                break;
-            }
-            match page.get("earlierPosition").and_then(Value::as_u64) {
-                Some(position) if page.get("hasMore") == Some(&Value::Bool(true)) => {
-                    args["beforePosition"] = json!(position);
-                }
-                _ => break,
-            }
-        }
-        snapshot.ok_or_else(|| McpError::Failed("t3_thread_read: empty".into()))
+    /// Reads the thread header: what is still running or awaited on the thread right now.
+    pub fn snapshot(&self, thread_id: &str) -> Result<Snapshot, McpError> {
+        let page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 1, "maxCharsPerItem": 1, "runLimit": 1}))?;
+        Ok(header_snapshot(&page))
     }
 
     pub fn driver(&self, thread_id: &str) -> Result<Option<Driver>, McpError> {
@@ -260,32 +243,6 @@ pub fn parse_event(raw: &Value) -> Option<Event> {
     })
 }
 
-/// Builds the snapshot from the first page's header and scans every page for the run's opening
-/// message. Returns the snapshot and whether the scan is finished.
-fn snapshot_from_page(page: &Value, run_id: &str, so_far: Option<&Snapshot>) -> (Snapshot, bool) {
-    let mut snapshot = so_far.cloned().unwrap_or_else(|| header_snapshot(page));
-    let items = page
-        .get("items")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    for item in items {
-        let same_run = item.get("runId").and_then(Value::as_str) == Some(run_id);
-        if same_run && item.get("type").and_then(Value::as_str) == Some("user_message") {
-            snapshot.run_started_by_outside_send |=
-                item.get("creationSource").and_then(Value::as_str) == Some("mcp");
-            return (snapshot, true);
-        }
-    }
-    let target = ordinal_of(run_id);
-    let oldest = items
-        .iter()
-        .filter_map(|i| i.get("runId").and_then(Value::as_str))
-        .filter_map(ordinal_of)
-        .min();
-    let reached_before_run = matches!((target, oldest), (Some(t), Some(o)) if o < t);
-    (snapshot, reached_before_run)
-}
-
 fn driver_from_page(page: &Value) -> Option<Driver> {
     let first = page.get("items")?.as_array()?.first()?;
     if first.get("type").and_then(Value::as_str) != Some("user_message") {
@@ -321,10 +278,6 @@ fn valid_conversation_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn ordinal_of(run_id: &str) -> Option<u64> {
-    run_id.rsplit_once(":ordinal:")?.1.parse().ok()
-}
-
 fn header_snapshot(page: &Value) -> Snapshot {
     let thread = page.get("thread").unwrap_or(&Value::Null);
     let flag = |key: &str| thread.get(key).and_then(Value::as_bool).unwrap_or(false);
@@ -351,7 +304,6 @@ fn header_snapshot(page: &Value) -> Snapshot {
                 prs.iter()
                     .any(|pr| pr.get("watching") == Some(&Value::Bool(true)))
             }),
-        run_started_by_outside_send: false,
         driver: None,
     }
 }
@@ -426,30 +378,13 @@ mod tests {
     }
 
     #[test]
-    fn outside_send_is_the_runs_opening_user_message_from_mcp() {
-        let run = "run:thread:mcp%3At1:ordinal:6";
-        let items = json!([{"runId": run, "type": "assistant_message", "creationSource": "provider"},
-                           {"runId": run, "type": "user_message", "creationSource": "mcp"}]);
-        let (snapshot, done) = snapshot_from_page(&page(items, true), run, None);
-        assert!(done && snapshot.run_started_by_outside_send && snapshot.watching_pull_request);
-    }
-
-    #[test]
-    fn a_pr_watch_run_has_no_user_message_so_it_is_not_an_outside_send() {
-        let run = "run:thread:mcp%3At1:ordinal:6";
-        let items = json!([{"runId": run, "type": "assistant_message", "creationSource": "provider"},
-                           {"runId": "run:thread:mcp%3At1:ordinal:5", "type": "user_message", "creationSource": "mcp"}]);
-        let (snapshot, done) = snapshot_from_page(&page(items, true), run, None);
-        assert!(done && !snapshot.run_started_by_outside_send);
-    }
-
-    #[test]
-    fn keeps_paging_while_the_page_is_still_inside_the_run() {
-        let run = "run:thread:mcp%3At1:ordinal:6";
-        let items =
-            json!([{"runId": run, "type": "assistant_message", "creationSource": "provider"}]);
-        let (_, done) = snapshot_from_page(&page(items, true), run, None);
-        assert!(!done);
+    fn an_awaited_background_task_or_pr_watch_is_in_the_snapshot() {
+        let page = json!({"thread": {"activeRunId": null, "pendingRequestCount": 0, "blockedOnThreadWait": false,
+                                     "pendingBackgroundTasks": [{"kind": "pull_request_watch"}],
+                                     "pullRequests": [{"watching": true}]}, "items": []});
+        let snapshot = header_snapshot(&page);
+        assert_eq!(snapshot.pending_background_tasks, 1);
+        assert!(snapshot.watching_pull_request && !snapshot.parked());
     }
 
     #[test]

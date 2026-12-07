@@ -180,11 +180,19 @@ fn handle(
     attempts: &mut HashMap<String, u32>,
     event: &Event,
 ) -> Result<bool, McpError> {
+    if decide::still_settling(event, now_ms()) {
+        log!(
+            "hold thread={} {}: a poll must pass before a completed run is decided",
+            event.thread_id,
+            event_label(event)
+        );
+        return Ok(false);
+    }
     let mut snapshot = match &event.kind {
-        EventKind::RunSettled { run_id, outcome }
+        EventKind::RunSettled { outcome, .. }
             if !event.is_subagent_child && wants_snapshot(outcome) =>
         {
-            match mcp.snapshot(&event.thread_id, run_id) {
+            match mcp.snapshot(&event.thread_id) {
                 Ok(snapshot) => snapshot,
                 Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
                 Err(why) => {
@@ -350,8 +358,8 @@ fn record(wake: &Wake, send_id: String, event: &Event, sent_ms: i64, notice: boo
     }
 }
 
-fn log_decision(event: &Event, decision: &Decision) {
-    let what = match &event.kind {
+fn event_label(event: &Event) -> String {
+    match &event.kind {
         EventKind::RunSettled { run_id, outcome } => format!(
             "run_settled run={} outcome={outcome:?}",
             decide::run_ordinal(run_id)
@@ -360,13 +368,20 @@ fn log_decision(event: &Event, decision: &Decision) {
             format!("needs_input request={request_id} kind={kind:?}")
         }
         EventKind::InputResolved { request_id } => format!("input_resolved request={request_id}"),
-    };
+    }
+}
+
+fn log_decision(event: &Event, decision: &Decision) {
     let verdict = match decision {
         Decision::Wake(wake) => format!("wake({})", wake.kind.as_str()),
         Decision::Skip(Skip::NoRoute(kind)) => format!("skip(no_route:{})", kind.as_str()),
         Decision::Skip(skip) => format!("skip({skip:?})"),
     };
-    log!("decision thread={} {what} -> {verdict}", event.thread_id);
+    log!(
+        "decision thread={} {} -> {verdict}",
+        event.thread_id,
+        event_label(event)
+    );
 }
 
 /// Where one message goes: the driver's own conversation, the one t3-wake made for this bot and
