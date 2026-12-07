@@ -5,4 +5,5 @@
 - **Route**: an entry in `routes.json` that maps a T3 project to the bot that hears about its threads' stops. A `default` bot covers projects with no entry.
 - **Bot**: the automated agent that a route wakes.
 - **Driver**: the bot that started a thread and is working through it. A brief names it on a `driver:` line, and a stop is reported to it before the project's lead.
+- **Conversation**: an OpenMausBot conversation (a task) inside a bot. It is the unit a wake is delivered to.
 - **Wake**: the single call `t3-wake` makes to a bot after a stop.

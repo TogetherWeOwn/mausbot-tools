@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::clock::parse_iso_ms;
-use crate::decide::{Event, EventKind, InputKind, Outcome, Snapshot};
+use crate::decide::{Driver, Event, EventKind, InputKind, Outcome, Snapshot};
 
 const PROTOCOL: &str = "2026-07-28";
 
@@ -48,6 +48,7 @@ pub struct Poll {
 /// Header fields of a thread, for the follow-up check.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ThreadState {
+    pub title: String,
     pub run_count: u64,
     pub pending_request_count: u32,
     pub settled: bool,
@@ -158,7 +159,7 @@ impl Mcp {
         snapshot.ok_or_else(|| McpError::Failed("t3_thread_read: empty".into()))
     }
 
-    pub fn driver(&self, thread_id: &str) -> Result<Option<String>, McpError> {
+    pub fn driver(&self, thread_id: &str) -> Result<Option<Driver>, McpError> {
         let page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "afterPosition": -1, "limit": 1, "maxCharsPerItem": 600, "runLimit": 1}))?;
         Ok(driver_from_page(&page))
     }
@@ -285,7 +286,7 @@ fn snapshot_from_page(page: &Value, run_id: &str, so_far: Option<&Snapshot>) -> 
     (snapshot, reached_before_run)
 }
 
-fn driver_from_page(page: &Value) -> Option<String> {
+fn driver_from_page(page: &Value) -> Option<Driver> {
     let first = page.get("items")?.as_array()?.first()?;
     if first.get("type").and_then(Value::as_str) != Some("user_message") {
         return None;
@@ -293,14 +294,31 @@ fn driver_from_page(page: &Value) -> Option<String> {
     parse_driver(first.get("text")?.as_str()?)
 }
 
-/// A brief names its bot on a `driver: <name>` line among its first 8 lines.
-pub fn parse_driver(text: &str) -> Option<String> {
+/// A brief names its bot on a `driver: <name>` or `driver: <name>/<conversation id>` line among its
+/// first 8 lines. The line is thread text, so an id that is not a plain id is dropped.
+pub fn parse_driver(text: &str) -> Option<Driver> {
     text.lines().take(8).find_map(|line| {
         let (key, value) = line.split_once(':')?;
-        let value = value.trim();
-        (key.trim().eq_ignore_ascii_case("driver") && !value.is_empty())
-            .then(|| value.chars().take(60).collect())
+        if !key.trim().eq_ignore_ascii_case("driver") {
+            return None;
+        }
+        let (name, conversation) = value.split_once('/').unwrap_or((value, ""));
+        let name: String = name.trim().chars().take(60).collect();
+        let conversation = conversation.trim();
+        (!name.is_empty()).then(|| Driver {
+            name,
+            conversation: valid_conversation_id(conversation).then(|| conversation.to_owned()),
+        })
     })
+}
+
+/// 1 to 64 of `[A-Za-z0-9_-]`, starting with a letter or digit, so it can never read as a flag.
+fn valid_conversation_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn ordinal_of(run_id: &str) -> Option<u64> {
@@ -341,6 +359,11 @@ fn header_snapshot(page: &Value) -> Snapshot {
 pub fn parse_thread_state(page: &Value) -> Option<ThreadState> {
     let thread = page.get("thread")?;
     Some(ThreadState {
+        title: thread
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
         run_count: thread.get("runCount")?.as_u64()?,
         pending_request_count: header_snapshot(page).pending_request_count,
         settled: thread
@@ -396,7 +419,7 @@ mod tests {
     }
 
     fn page(items: Value, has_more: bool) -> Value {
-        json!({"thread": {"activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [],
+        json!({"thread": {"title": "Fix it", "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [],
                           "blockedOnThreadWait": false, "settled": false, "archived": false, "snoozed": false,
                           "runCount": 6, "pullRequests": [{"watching": true}]},
                "items": items, "hasMore": has_more, "earlierPosition": 40})
@@ -432,7 +455,7 @@ mod tests {
     #[test]
     fn driver_line_may_follow_a_slash_command_and_ignores_case() {
         let brief = "/pstack:poteto-mode\n\nDRIVER:  Worker-B \nGoal: fix it";
-        assert_eq!(parse_driver(brief).as_deref(), Some("Worker-B"));
+        assert_eq!(parse_driver(brief), Some(driver("Worker-B", None)));
     }
 
     #[test]
@@ -442,16 +465,49 @@ mod tests {
         let late = format!("{}driver: bot-b", "x\n".repeat(8));
         assert_eq!(parse_driver(&late), None);
         let last_line = format!("{}driver: bot-b", "x\n".repeat(7));
-        assert_eq!(parse_driver(&last_line).as_deref(), Some("bot-b"));
-        assert_eq!(parse_driver("driver: a\ndriver: b").as_deref(), Some("a"));
+        assert_eq!(parse_driver(&last_line), Some(driver("bot-b", None)));
+        assert_eq!(
+            parse_driver("driver: a\ndriver: b"),
+            Some(driver("a", None))
+        );
+    }
+
+    fn driver(name: &str, conversation: Option<&str>) -> Driver {
+        Driver {
+            name: name.into(),
+            conversation: conversation.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn driver_line_may_carry_the_drivers_conversation_id() {
+        assert_eq!(
+            parse_driver("driver: bot-b/3f2a-9c_D"),
+            Some(driver("bot-b", Some("3f2a-9c_D")))
+        );
+        assert_eq!(
+            parse_driver("driver: bot-b / 3f2a"),
+            Some(driver("bot-b", Some("3f2a")))
+        );
+        assert_eq!(parse_driver("driver: a/b/c"), Some(driver("a", None)));
+        let too_long = format!("driver: bot-b/{}", "a".repeat(65));
+        assert_eq!(parse_driver(&too_long), Some(driver("bot-b", None)));
+        for bad in ["-rf", "a b", "a;b", "", "_x"] {
+            assert_eq!(
+                parse_driver(&format!("driver: bot-b/{bad}")),
+                Some(driver("bot-b", None)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(parse_driver("driver: /3f2a"), None);
     }
 
     #[test]
     fn driver_comes_from_the_first_item_only_when_it_is_a_user_message() {
         let first = json!([{"position": 0, "type": "user_message", "text": "driver: bot-b"}]);
         assert_eq!(
-            driver_from_page(&page(first, true)).as_deref(),
-            Some("bot-b")
+            driver_from_page(&page(first, true)),
+            Some(driver("bot-b", None))
         );
         let not_a_brief =
             json!([{"position": 0, "type": "assistant_message", "text": "driver: bot-b"}]);
@@ -465,6 +521,7 @@ mod tests {
         assert_eq!(
             state,
             ThreadState {
+                title: "Fix it".into(),
                 run_count: 6,
                 pending_request_count: 0,
                 settled: false,
