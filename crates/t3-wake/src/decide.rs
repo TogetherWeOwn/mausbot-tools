@@ -44,25 +44,20 @@ pub struct Snapshot {
     pub pending_background_tasks: u32,
     pub blocked_on_thread_wait: bool,
     pub watching_pull_request: bool,
-    pub settled: bool,
-    pub archived: bool,
-    pub snoozed: bool,
     /// The run's opening message was sent by an outside MCP client (a bot), not by T3 or the owner.
     pub run_started_by_outside_send: bool,
     pub driver: Option<String>,
 }
 
 impl Snapshot {
-    /// Stopped, and nothing inside T3 will wake the thread again.
+    /// Stopped, and nothing inside T3 will wake the thread again. Settled, archived and snoozed are
+    /// inbox marks, not work: T3 settles a finished thread itself, so they never count against this.
     pub fn parked(&self) -> bool {
         self.active_run_id.is_none()
             && self.pending_request_count == 0
             && self.pending_background_tasks == 0
             && !self.blocked_on_thread_wait
             && !self.watching_pull_request
-            && !self.settled
-            && !self.archived
-            && !self.snoozed
     }
 }
 
@@ -393,6 +388,16 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_thread_wakes_its_driver_whatever_inbox_marks_it_carries() {
+        let wake = wake_of(decide(
+            &settled(Outcome::Completed),
+            &driven_by("worker-b"),
+            &routes(),
+        ));
+        assert_eq!((wake.kind, wake.bot.as_str()), (WakeKind::Parked, "bot-b"));
+    }
+
+    #[test]
     fn completed_and_parked_wakes_the_lead() {
         let wake = wake_of(decide(&settled(Outcome::Completed), &parked(), &routes()));
         assert_eq!(wake.kind, WakeKind::Parked);
@@ -437,18 +442,6 @@ mod tests {
             },
             Snapshot {
                 watching_pull_request: true,
-                ..parked()
-            },
-            Snapshot {
-                settled: true,
-                ..parked()
-            },
-            Snapshot {
-                archived: true,
-                ..parked()
-            },
-            Snapshot {
-                snoozed: true,
                 ..parked()
             },
         ];

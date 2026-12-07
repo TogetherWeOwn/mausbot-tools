@@ -13,7 +13,7 @@ Wakes the bot that drives a T3 Code thread when the thread stops and nothing ins
 | Event | Woken bot |
 |---|---|
 | Run completed, and an outside client (a bot) sent the message that started it | the driver, else the project's lead (`finished`) |
-| Run completed, not asked for by a bot, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR, not settled, archived or snoozed | the driver, else the project's lead (`parked`) |
+| Run completed, not asked for by a bot, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR. A settled, archived or snoozed thread counts as parked: those are inbox marks, and T3 settles a finished thread itself | the driver, else the project's lead (`parked`) |
 | Run failed | the driver, else the project's lead (`failed`) |
 | `user_input` question | the driver, else the project's lead (`question`) |
 | `approval` request | the approval bot (`approval`) |

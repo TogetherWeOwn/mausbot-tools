@@ -333,9 +333,6 @@ fn header_snapshot(page: &Value) -> Snapshot {
                 prs.iter()
                     .any(|pr| pr.get("watching") == Some(&Value::Bool(true)))
             }),
-        settled: flag("settled"),
-        archived: flag("archived"),
-        snoozed: flag("snoozed"),
         run_started_by_outside_send: false,
         driver: None,
     }
