@@ -408,7 +408,9 @@ fn card_text(
     facts: &Facts,
     routes: &Routes,
 ) -> String {
-    let label = clip(clean(label).lines().next().unwrap_or(""), TITLE_CHARS);
+    // Not cut to the title length: a secret's label is also the 1Password item title the thread
+    // looks up, so it must reach the bot whole.
+    let label = clip(clean(label).lines().next().unwrap_or(""), REQUEST_CHARS);
     let person = |verb: &str| format!("Only a person can {verb} it in T3. Tell the owner.");
     let (what, todo) = match kind {
         "secret_request" => {
@@ -424,12 +426,13 @@ fn card_text(
             // A message sent to the thread waits behind the card, so only an interrupt reaches it.
             let interrupt =
                 "interrupt the run (t3_thread_interrupt), since the card holds back any message,";
-            let todo = match (&route, &routes.secrets_vault) {
+            let vault = routes.secrets_vault.as_deref().map(str::trim);
+            let todo = match (&route, vault.filter(|v| !v.is_empty())) {
                 (SecretRoute::Agent(_), Some(vault)) => format!(
-                    "Create it and save it in 1Password vault \"{vault}\" as an item titled \"{label}\", with the value in its credential field and never in a command line or output. Then {interrupt} and tell the thread to fetch it from 1Password."
+                    "Create it and save it in 1Password vault \"{vault}\" as an item titled \"{label}\", with the value in its credential field and never in a command line or output. Then {interrupt} and tell the thread to fetch item \"{label}\" from 1Password vault \"{vault}\"."
                 ),
                 (SecretRoute::Owner(_), Some(vault)) => format!(
-                    "Tell the owner to fill the card in T3, or to save it in 1Password vault \"{vault}\" as an item titled \"{label}\". After a save, {interrupt} and tell the thread to fetch it from 1Password."
+                    "Tell the owner to fill the card in T3, or to save it in 1Password vault \"{vault}\" as an item titled \"{label}\". After a save, {interrupt} and tell the thread to fetch item \"{label}\" from 1Password vault \"{vault}\"."
                 ),
                 (SecretRoute::Agent(_), None) => format!(
                     "To have the thread create it itself, {interrupt} and tell it so. Relay it to the owner if it cannot be created."
@@ -1384,7 +1387,16 @@ mod tests {
         ), "{}", wake.text);
         assert!(
             wake.text
-                .contains("tell the thread to fetch it from 1Password")
+                .contains("tell the thread to fetch item \"Project A prod service key\" from 1Password vault \"Threads\"")
+        );
+        let blank = Routes {
+            secrets_vault: Some(" ".into()),
+            ..routes()
+        };
+        let wake = wake_of(decide(&event, &snapshot, &blank));
+        assert!(
+            !wake.text.contains("1Password"),
+            "a blank vault is no vault"
         );
     }
 

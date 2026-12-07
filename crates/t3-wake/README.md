@@ -49,7 +49,7 @@ T3 shows only a card's label (its title) and status. It does not expose a secret
 
 t3-wake never fills a card. T3 offers no outside way to answer one; only its web UI can. A message sent to the thread waits until the card closes, so the wake tells the bot to interrupt the run before it tells the thread anything.
 
-With `secrets_vault` set in `routes.json`, a secret's wake also says where the secret goes: create it (agent-made) or have the owner add it (owner-held) as an item titled with the card's label in that 1Password vault, then interrupt the run and tell the thread to fetch it. The thread reads it from 1Password itself, so the value never passes through the bot's message or t3-wake.
+With `secrets_vault` set in `routes.json`, a secret's wake also says where the secret goes: create it (agent-made) or have the owner add it (owner-held) as an item titled with the card's label in that 1Password vault, then interrupt the run and tell the thread to fetch that item from that vault. The label reaches the bot whole, up to 1,000 characters, so the item title matches what the thread looks up. The thread reads it from 1Password itself, so the value never passes through the bot's message or t3-wake.
 
 ## The driver line
 
