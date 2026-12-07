@@ -49,6 +49,8 @@ pub struct Snapshot {
     pub snoozed: bool,
     /// The run's opening message was sent by an outside MCP client (a bot), not by T3 or the owner.
     pub run_started_by_outside_send: bool,
+    /// The `driver:` name from the thread's first message, as written.
+    pub driver: Option<String>,
 }
 
 impl Snapshot {
@@ -83,14 +85,58 @@ pub struct Routes {
     pub approval: Option<String>,
     #[serde(default)]
     pub projects: HashMap<String, Route>,
+    /// Driver name as written in a brief -> bot passed to `openmausbot send`. Matched without case.
+    #[serde(default)]
+    pub bots: HashMap<String, String>,
+}
+
+/// Why a wake went to the bot it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Driver,
+    /// The brief named a driver that is not in `bots`; the wake fell back to the lead or default.
+    UnknownDriver,
+    Lead,
+    Default,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Driver => "driver",
+            Via::UnknownDriver => "unknown_driver",
+            Via::Lead => "lead",
+            Via::Default => "default",
+        }
+    }
 }
 
 impl Routes {
-    fn driver(&self, project_id: &str) -> Option<&str> {
-        self.projects
-            .get(project_id)
-            .map(|r| r.bot.as_str())
-            .or(self.default.as_deref())
+    pub fn route(&self, project_id: &str, driver: Option<&str>) -> Option<(&str, Via)> {
+        let named = driver.and_then(|name| {
+            self.bots
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, bot)| bot.as_str())
+        });
+        if let Some(bot) = named {
+            return Some((bot, Via::Driver));
+        }
+        let unknown = driver.is_some();
+        if let Some(lead) = self.projects.get(project_id) {
+            let via = if unknown {
+                Via::UnknownDriver
+            } else {
+                Via::Lead
+            };
+            return Some((lead.bot.as_str(), via));
+        }
+        let via = if unknown {
+            Via::UnknownDriver
+        } else {
+            Via::Default
+        };
+        self.default.as_deref().map(|bot| (bot, via))
     }
 
     fn approver(&self) -> Option<&str> {
@@ -132,6 +178,8 @@ impl WakeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wake {
     pub bot: String,
+    /// `None` for an approval, which goes to the approver.
+    pub via: Option<Via>,
     pub kind: WakeKind,
     pub thread_id: String,
     pub run_id: Option<String>,
@@ -166,12 +214,19 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
     match &event.kind {
         EventKind::InputResolved { .. } => Decision::Skip(Skip::InputResolved),
         EventKind::NeedsInput { request_id, kind } => {
-            let (wake_kind, bot) = match kind {
-                InputKind::UserInput => (WakeKind::Question, routes.driver(&event.project_id)),
-                InputKind::Approval => (WakeKind::Approval, routes.approver()),
+            let (wake_kind, target) = match kind {
+                InputKind::UserInput => (
+                    WakeKind::Question,
+                    routes
+                        .route(&event.project_id, snapshot.driver.as_deref())
+                        .map(|(bot, via)| (bot, Some(via))),
+                ),
+                InputKind::Approval => {
+                    (WakeKind::Approval, routes.approver().map(|bot| (bot, None)))
+                }
                 InputKind::Other => return Decision::Skip(Skip::Unrecognised),
             };
-            let Some(bot) = bot else {
+            let Some((bot, via)) = target else {
                 return Decision::Skip(Skip::NoRoute(wake_kind));
             };
             let text = match wake_kind {
@@ -186,6 +241,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
             };
             Decision::Wake(Wake {
                 bot: bot.to_owned(),
+                via,
                 kind: wake_kind,
                 thread_id: event.thread_id.clone(),
                 run_id: None,
@@ -208,7 +264,8 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 Outcome::Completed if snapshot.parked() => (WakeKind::Parked, "completed"),
                 Outcome::Completed => return Decision::Skip(Skip::NotParked),
             };
-            let Some(bot) = routes.driver(&event.project_id) else {
+            let Some((bot, via)) = routes.route(&event.project_id, snapshot.driver.as_deref())
+            else {
                 return Decision::Skip(Skip::NoRoute(wake_kind));
             };
             let text = format!(
@@ -219,6 +276,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
             );
             Decision::Wake(Wake {
                 bot: bot.to_owned(),
+                via: Some(via),
                 kind: wake_kind,
                 thread_id: event.thread_id.clone(),
                 run_id: Some(run_id.clone()),
@@ -302,6 +360,7 @@ mod tests {
                     name: Some("Project A".into()),
                 },
             )]),
+            bots: HashMap::from([("Worker-B".to_owned(), "bot-b".to_owned())]),
         }
     }
 
@@ -462,6 +521,78 @@ mod tests {
             (approval.kind, approval.bot.as_str()),
             (WakeKind::Approval, "mausbot")
         );
+    }
+
+    fn driven_by(name: &str) -> Snapshot {
+        Snapshot {
+            driver: Some(name.into()),
+            ..parked()
+        }
+    }
+
+    #[test]
+    fn the_driver_beats_the_lead_and_matches_without_case() {
+        for name in ["Worker-B", "worker-b", "WORKER-B"] {
+            let wake = wake_of(decide(
+                &settled(Outcome::Completed),
+                &driven_by(name),
+                &routes(),
+            ));
+            assert_eq!((wake.bot.as_str(), wake.via), ("bot-b", Some(Via::Driver)));
+        }
+        let question = wake_of(decide(
+            &needs_input(InputKind::UserInput),
+            &driven_by("worker-b"),
+            &routes(),
+        ));
+        assert_eq!(question.bot, "bot-b");
+    }
+
+    #[test]
+    fn an_unknown_driver_falls_back_to_the_lead_then_the_default() {
+        let wake = wake_of(decide(
+            &settled(Outcome::Failed),
+            &driven_by("nobody"),
+            &routes(),
+        ));
+        assert_eq!(
+            (wake.bot.as_str(), wake.via),
+            ("lead-a", Some(Via::UnknownDriver))
+        );
+        let elsewhere = Event {
+            project_id: "elsewhere".into(),
+            ..settled(Outcome::Failed)
+        };
+        let wake = wake_of(decide(&elsewhere, &driven_by("nobody"), &routes()));
+        assert_eq!(
+            (wake.bot.as_str(), wake.via),
+            ("mausbot", Some(Via::UnknownDriver))
+        );
+    }
+
+    #[test]
+    fn no_driver_uses_the_lead_then_the_default() {
+        let wake = wake_of(decide(&settled(Outcome::Completed), &parked(), &routes()));
+        assert_eq!((wake.bot.as_str(), wake.via), ("lead-a", Some(Via::Lead)));
+        let elsewhere = Event {
+            project_id: "elsewhere".into(),
+            ..settled(Outcome::Completed)
+        };
+        let wake = wake_of(decide(&elsewhere, &parked(), &routes()));
+        assert_eq!(
+            (wake.bot.as_str(), wake.via),
+            ("mausbot", Some(Via::Default))
+        );
+    }
+
+    #[test]
+    fn approval_goes_to_the_approver_whatever_the_driver() {
+        let wake = wake_of(decide(
+            &needs_input(InputKind::Approval),
+            &driven_by("worker-b"),
+            &routes(),
+        ));
+        assert_eq!((wake.bot.as_str(), wake.via), ("mausbot", None));
     }
 
     #[test]

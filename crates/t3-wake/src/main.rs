@@ -17,7 +17,7 @@ use std::{env, fs, thread};
 
 use clock::{day_of, format_iso, now_ms};
 use decide::{
-    Cap, Decision, Event, EventKind, Routes, Skip, Snapshot, Wake, WakeKind, cap, cap_notice,
+    Cap, Decision, Event, EventKind, Routes, Skip, Snapshot, Via, Wake, WakeKind, cap, cap_notice,
     decide,
 };
 use mcp::{Mcp, McpError};
@@ -174,7 +174,7 @@ fn handle(
     attempts: &mut HashMap<String, u32>,
     event: &Event,
 ) -> Result<bool, McpError> {
-    let snapshot = match &event.kind {
+    let mut snapshot = match &event.kind {
         EventKind::RunSettled { run_id, outcome }
             if !event.is_subagent_child && wants_snapshot(outcome) =>
         {
@@ -202,11 +202,34 @@ fn handle(
             record.acted = Some(true);
         }
     }
-    let decision = decide(event, &snapshot, routes);
+    let mut decision = decide(event, &snapshot, routes);
+    let reads_driver = !routes.bots.is_empty()
+        && matches!(&decision, Decision::Wake(wake) if wake.kind != WakeKind::Approval);
+    if reads_driver {
+        match mcp.driver(&event.thread_id) {
+            Ok(driver) => {
+                snapshot.driver = driver;
+                decision = decide(event, &snapshot, routes);
+            }
+            Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+            Err(why) => {
+                return Ok(give_up_or_retry(
+                    state,
+                    attempts,
+                    event,
+                    &format!("driver: {why}"),
+                ));
+            }
+        }
+    }
     log_decision(event, &decision);
     let Decision::Wake(wake) = decision else {
         return Ok(true);
     };
+    if wake.via == Some(Via::UnknownDriver) {
+        let name = snapshot.driver.as_deref().unwrap_or_default();
+        log!("unknown driver thread={} name={name:?}", wake.thread_id);
+    }
     if state.already_sent(&wake.send_id) {
         return Ok(true);
     }
@@ -235,10 +258,11 @@ fn handle(
         Ok(()) => {
             let sent_ms = now_ms();
             log!(
-                "wake sent kind={} thread={} bot={} latency_ms={}",
+                "wake sent kind={} thread={} bot={} via={} latency_ms={}",
                 if notice { "cap" } else { wake.kind.as_str() },
                 wake.thread_id,
                 wake.bot,
+                wake.via.map_or("approval", Via::as_str),
                 sent_ms - event.occurred_at_ms
             );
             state
