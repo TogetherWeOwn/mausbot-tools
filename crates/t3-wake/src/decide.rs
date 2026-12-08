@@ -151,6 +151,8 @@ pub enum Via {
     UnknownDriver,
     Lead,
     Default,
+    /// The bot named above would not take the message, so it went to the default bot.
+    Fallback,
 }
 
 impl Via {
@@ -160,6 +162,7 @@ impl Via {
             Via::UnknownDriver => "unknown_driver",
             Via::Lead => "lead",
             Via::Default => "default",
+            Via::Fallback => "fallback",
         }
     }
 }
@@ -195,6 +198,20 @@ impl Routes {
             via
         };
         Some((bot, via))
+    }
+
+    /// Sends a wake the bot refused to the default bot instead. `false` when it already goes
+    /// there or there is no default. The send id stays, so a stop is still one wake.
+    pub fn fall_back(&self, wake: &mut Wake) -> bool {
+        match self.default.as_deref() {
+            Some(default) if default != wake.bot => {
+                wake.bot = default.to_owned();
+                wake.via = Some(Via::Fallback);
+                wake.conversation = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn approver(&self) -> Option<&str> {
@@ -1026,6 +1043,26 @@ mod tests {
             (wake.bot.as_str(), wake.via),
             ("mausbot", Some(Via::UnknownDriver))
         );
+    }
+
+    #[test]
+    fn a_wake_the_lead_refused_goes_to_the_default_under_the_same_send_id() {
+        let mut wake = wake_of(decide(&settled(Outcome::Failed), &parked(), &routes()));
+        let send_id = wake.send_id.clone();
+        assert_eq!(wake.bot, "lead-a");
+        assert!(routes().fall_back(&mut wake));
+        assert_eq!(
+            (wake.bot.as_str(), wake.via, wake.conversation.as_deref()),
+            ("mausbot", Some(Via::Fallback), None)
+        );
+        assert_eq!(wake.send_id, send_id);
+        assert!(!routes().fall_back(&mut wake));
+        let no_default = Routes {
+            default: None,
+            ..routes()
+        };
+        let mut lead = wake_of(decide(&settled(Outcome::Failed), &parked(), &routes()));
+        assert!(!no_default.fall_back(&mut lead));
     }
 
     #[test]
