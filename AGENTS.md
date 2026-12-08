@@ -88,6 +88,7 @@ Most code changes do not need an internal documentation change. Agents can read 
 - `docs/`: `user/` for people who run the tools, `internals/` for decisions, `operations/` for development and release runbooks.
 - `.github/`: CI, release, and contributor workflows. `.github/scripts/` holds the tested release and policy scripts.
 - `scripts/`: repository scripts for setup and the scoped local check.
+- `legacy/t3-handoff-bin/`: the inventory of the server's T3 operations scripts and the plan to replace them. The scripts themselves live in a private mirror repository, never here.
 
 ### Internal docs by area
 
