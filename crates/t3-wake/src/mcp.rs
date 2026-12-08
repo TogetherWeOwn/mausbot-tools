@@ -188,7 +188,11 @@ impl Mcp {
     /// Reads the thread header (what is still running or awaited right now), its title, and the
     /// stopped run's last assistant message.
     pub fn snapshot(&self, thread_id: &str, run_id: &str) -> Result<Snapshot, McpError> {
-        let page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
+        let mut page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
+        if let Some(shown) = hidden_newer(&page) {
+            let more = self.read_thread(json!({"threadId": thread_id, "view": "messages", "afterPosition": shown, "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
+            merge_items(&mut page, &more);
+        }
         let mut snapshot = header_snapshot(&page);
         snapshot.facts.title = title_of(&page);
         snapshot.facts.last_message = last_message(&page, run_id);
@@ -624,11 +628,49 @@ fn item_is(item: &Value, kind: &str) -> bool {
 }
 
 /// Items come newest first.
+/// The matching item with the highest `position`. T3 lists a page oldest first, so the
+/// first match is the oldest one; items without a position keep their listed order.
 fn newest_item(page: &Value, wanted: impl Fn(&Value) -> bool) -> Option<&Value> {
     page.get("items")?
         .as_array()?
         .iter()
-        .find(|item| wanted(item))
+        .rev()
+        .filter(|item| wanted(item))
+        .max_by_key(|item| {
+            item.get("position")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MIN)
+        })
+}
+
+/// The highest position a page shows, when its `nextPosition` is past it. A newest-messages
+/// read can leave out the newest item (2026-12-08: a run's final report at 581 missing from a
+/// page that ended at 571); reading after the last shown position returns it.
+fn hidden_newer(page: &Value) -> Option<i64> {
+    let shown = page
+        .get("items")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("position").and_then(Value::as_i64))
+        .max()?;
+    let next = page.get("nextPosition").and_then(Value::as_i64)?;
+    (next > shown).then_some(shown)
+}
+
+/// Adds a follow-up page's items to `page`, skipping positions it already holds.
+fn merge_items(page: &mut Value, more: &Value) {
+    let Some(extra) = more.get("items").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in extra {
+        let pos = item.get("position");
+        if pos.is_none() || !items.iter().any(|i| i.get("position") == pos) {
+            items.push(item.clone());
+        }
+    }
 }
 
 /// The item's text, `…`-ended when T3 cut it.
@@ -992,6 +1034,42 @@ mod tests {
             Some("Long…")
         );
         assert_eq!(last_message(&page(json!([]), false), "r7"), None);
+    }
+
+    #[test]
+    fn the_newest_message_is_the_highest_position_since_t3_lists_oldest_first() {
+        let items = json!([
+            {"position": 560, "type": "assistant_message", "runId": "r60", "text": "Taking one more sample"},
+            {"position": 571, "type": "assistant_message", "runId": "r60", "text": "Final report"},
+        ]);
+        assert_eq!(
+            last_message(&page(items, false), "r60").as_deref(),
+            Some("Final report")
+        );
+    }
+
+    #[test]
+    fn a_report_hidden_past_the_newest_page_is_found_by_reading_after_it() {
+        let mut first = page(
+            json!([
+                {"position": 567, "type": "assistant_message", "runId": "r60", "text": "Taking one more sample"},
+                {"position": 571, "type": "assistant_message", "runId": "r60", "text": "Slow plays split"},
+            ]),
+            false,
+        );
+        first["nextPosition"] = json!(582);
+        assert_eq!(hidden_newer(&first), Some(571));
+        let more = json!({"items": [
+            {"position": 571, "type": "assistant_message", "runId": "r60", "text": "Slow plays split"},
+            {"position": 581, "type": "assistant_message", "runId": "r60", "text": "The work is merged"},
+        ], "nextPosition": 581});
+        assert_eq!(hidden_newer(&more), None);
+        merge_items(&mut first, &more);
+        assert_eq!(first["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            last_message(&first, "r60").as_deref(),
+            Some("The work is merged")
+        );
     }
 
     #[test]
