@@ -637,6 +637,7 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
                 &first.bot,
                 &first.thread_id,
                 first.conversation.as_deref(),
+                routes.fresh_for(&first.bot),
             );
             log!(
                 "dry-run would send bot={} id={send_id} wakes={} {}",
@@ -659,6 +660,7 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
             .retain(|q| q.sent_as.as_deref() != Some(send_id.as_str()));
         let sent = deliver(
             state,
+            routes.fresh_for(&first.bot),
             &first.bot,
             &first.thread_id,
             first.conversation.as_deref(),
@@ -864,7 +866,19 @@ struct Target {
 }
 
 impl Target {
-    fn pick(state: &State, bot: &str, thread_id: &str, driver_conversation: Option<&str>) -> Self {
+    fn pick(
+        state: &State,
+        bot: &str,
+        thread_id: &str,
+        driver_conversation: Option<&str>,
+        fresh: bool,
+    ) -> Self {
+        if fresh {
+            return Self {
+                to: "fresh",
+                conversation: None,
+            };
+        }
         if let Some(id) = driver_conversation {
             return Self {
                 to: "driver",
@@ -893,8 +907,10 @@ impl Target {
 
 /// Sends one message and returns the conversation it landed in and which target was used. A
 /// conversation t3-wake made is remembered; the driver's own is never stored.
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     state: &mut State,
+    fresh: bool,
     bot: &str,
     thread_id: &str,
     driver_conversation: Option<&str>,
@@ -902,7 +918,7 @@ fn deliver(
     text: &str,
     title: impl FnOnce() -> String,
 ) -> Result<(String, &'static str), String> {
-    let target = Target::pick(state, bot, thread_id, driver_conversation);
+    let target = Target::pick(state, bot, thread_id, driver_conversation, fresh);
     let sent = match &target.conversation {
         Some(id) => openmausbot::send(bot, Task::Existing(id), send_id, text),
         None => {
@@ -911,7 +927,7 @@ fn deliver(
         }
     };
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
-    if target.to != "driver" {
+    if target.to != "driver" && target.to != "fresh" {
         state.remember_conversation(bot, thread_id, &conversation, now_ms());
     }
     Ok((conversation, target.to))
@@ -943,9 +959,16 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     }
     let id = decide::send_id(WakeKind::Approval, "t3-wake-auth", &today);
     let text = "[t3-wake] T3 rejected the t3-wake token (401). No wakes until it is reissued: t3 auth session issue --scope orchestration:read --subject mcp-client, then replace ~/.config/t3-wake/token.";
-    let sent = deliver(state, bot, "t3-wake", None, &id, text, || {
-        "T3: t3-wake alerts".to_owned()
-    });
+    let sent = deliver(
+        state,
+        routes.fresh_for(bot),
+        bot,
+        "t3-wake",
+        None,
+        &id,
+        text,
+        || "T3: t3-wake alerts".to_owned(),
+    );
     match sent {
         Ok(_) => state.last_auth_alert_day = Some(today),
         Err(why) => log!("auth alert not sent: {why}"),
@@ -994,6 +1017,18 @@ fn report_days(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_bot_gets_a_new_conversation_even_when_one_is_saved() {
+        let mut state = State::default();
+        state.remember_conversation("bot-e", "t-1", "conv-saved", 0);
+        let normal = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), false);
+        assert_eq!(normal.conversation.as_deref(), Some("conv-driver"));
+        let saved = Target::pick(&state, "bot-e", "t-1", None, false);
+        assert_eq!(saved.conversation.as_deref(), Some("conv-saved"));
+        let fresh = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), true);
+        assert_eq!((fresh.to, fresh.conversation), ("fresh", None));
+    }
     use crate::decide::Route;
     use serde_json::{Value, json};
     use std::io::{Read, Write};

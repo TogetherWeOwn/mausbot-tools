@@ -142,6 +142,10 @@ pub struct Routes {
     /// save the secret there, under the card's label, so the thread can fetch it itself.
     #[serde(default)]
     pub secrets_vault: Option<String>,
+    /// Bots that get a new conversation for every wake: never a saved one and never the driver's,
+    /// so no conversation grows with the thread (owner 2026-12-08, one Engineering lead).
+    #[serde(default)]
+    pub fresh: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -214,6 +218,10 @@ impl Routes {
         }
     }
 
+    pub fn fresh_for(&self, bot: &str) -> bool {
+        self.fresh.iter().any(|b| b.eq_ignore_ascii_case(bot))
+    }
+
     fn approver(&self) -> Option<&str> {
         self.approval.as_deref().or(self.default.as_deref())
     }
@@ -275,6 +283,9 @@ pub enum Skip {
     Superseded,
     NoRoute(WakeKind),
     Unrecognised,
+    /// Parked with every pull request merged or closed and no question in its last message:
+    /// nothing is left to decide, so no bot turn is spent on it (owner 2026-12-08).
+    MergedNoQuestion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,12 +305,50 @@ const TITLE_CHARS: usize = 120;
 /// At most this many pull requests are listed in one wake.
 pub const MAX_PULL_REQUESTS: usize = 3;
 
-fn driver_conversation(snapshot: &Snapshot, via: Option<Via>) -> Option<String> {
+fn driver_conversation(
+    snapshot: &Snapshot,
+    via: Option<Via>,
+    routes: &Routes,
+    bot: &str,
+) -> Option<String> {
+    if routes.fresh_for(bot) {
+        return None;
+    }
     snapshot
         .driver
         .as_ref()
         .filter(|_| via == Some(Via::Driver))
         .and_then(|driver| driver.conversation.clone())
+}
+
+/// The run's last message asks something or reports a block: a `?` outside a URL, a `NEEDS`
+/// marker (upper case, as briefs write it), or "blocked"/"blocker" in any case.
+pub fn asks_question(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if text.contains("NEEDS") || lower.contains("blocked") || lower.contains("blocker") {
+        return true;
+    }
+    text.lines().any(|line| {
+        let words: Vec<&str> = line
+            .split_whitespace()
+            .filter(|w| !w.contains("://"))
+            .collect();
+        words.iter().any(|w| w.contains('?'))
+    })
+}
+
+/// Every pull request is merged or closed (at least one exists) and the last message, which
+/// must be readable, asks nothing.
+fn merged_no_question(facts: &Facts) -> bool {
+    !facts.pull_requests.is_empty()
+        && facts
+            .pull_requests
+            .iter()
+            .all(|pr| matches!(pr.state, PrState::Merged | PrState::Closed))
+        && facts
+            .last_message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty() && !asks_question(m))
 }
 
 pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
@@ -366,7 +415,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 request_id: Some(request_id.clone()),
                 send_id: send_id(wake_kind, &event.thread_id, request_id),
                 text,
-                conversation: driver_conversation(snapshot, via),
+                conversation: driver_conversation(snapshot, via, routes, bot),
             })
         }
         EventKind::RunSettled { run_id, outcome } => {
@@ -380,6 +429,9 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 Outcome::Completed if snapshot.parked() => (WakeKind::Parked, "completed"),
                 Outcome::Completed => return Decision::Skip(Skip::NotParked),
             };
+            if wake_kind == WakeKind::Parked && merged_no_question(&snapshot.facts) {
+                return Decision::Skip(Skip::MergedNoQuestion);
+            }
             let Some((bot, via)) = routes.route(&event.project_id, snapshot.driver.as_ref()) else {
                 return Decision::Skip(Skip::NoRoute(wake_kind));
             };
@@ -410,7 +462,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 request_id: None,
                 send_id: send_id(wake_kind, &event.thread_id, run_id),
                 text,
-                conversation: driver_conversation(snapshot, Some(via)),
+                conversation: driver_conversation(snapshot, Some(via), routes, bot),
             })
         }
     }
@@ -803,6 +855,7 @@ mod tests {
             )]),
             bots: HashMap::from([("Worker-B".to_owned(), "bot-b".to_owned())]),
             secrets_vault: None,
+            fresh: Vec::new(),
         }
     }
 
@@ -1064,6 +1117,81 @@ mod tests {
         };
         let mut lead = wake_of(decide(&settled(Outcome::Failed), &parked(), &routes()));
         assert!(!no_default.fall_back(&mut lead));
+    }
+
+    fn with_prs(states: &[PrState], last: &str) -> Snapshot {
+        let mut snapshot = parked();
+        snapshot.facts.last_message = Some(last.into());
+        snapshot.facts.pull_requests = states
+            .iter()
+            .enumerate()
+            .map(|(i, state)| PullRequest {
+                repository: "TogetherWeOwn/repo".into(),
+                number: 100 + i as u64,
+                state: *state,
+                checks: None,
+            })
+            .collect();
+        snapshot
+    }
+
+    #[test]
+    fn a_parked_thread_with_every_pr_merged_and_no_question_wakes_nobody() {
+        let done = with_prs(
+            &[PrState::Merged, PrState::Closed],
+            "Merged #100, reviewed and approved; no open questions. https://x.dev/a?b=1",
+        );
+        assert_eq!(
+            decide(&settled(Outcome::Completed), &done, &routes()),
+            Decision::Skip(Skip::MergedNoQuestion)
+        );
+        // A failure always wakes, even with everything merged.
+        wake_of(decide(&settled(Outcome::Failed), &done, &routes()));
+    }
+
+    #[test]
+    fn a_question_an_open_pr_no_pr_or_no_last_message_still_wakes() {
+        let completed = settled(Outcome::Completed);
+        for snapshot in [
+            with_prs(&[PrState::Merged], "Merged. Should I start the follow-up?"),
+            with_prs(&[PrState::Merged], "NEEDS: owner decision on pricing"),
+            with_prs(&[PrState::Merged], "Blocked on the Stripe key."),
+            with_prs(&[PrState::Merged, PrState::Open], "Merged one, one open."),
+            with_prs(&[], "Research done."),
+            Snapshot {
+                facts: Facts {
+                    last_message: None,
+                    ..with_prs(&[PrState::Merged], "").facts
+                },
+                ..parked()
+            },
+        ] {
+            wake_of(decide(&completed, &snapshot, &routes()));
+        }
+    }
+
+    #[test]
+    fn a_fresh_bot_never_gets_the_drivers_conversation() {
+        let routes = Routes {
+            fresh: vec!["BOT-B".into()],
+            ..routes()
+        };
+        let snapshot = Snapshot {
+            driver: Some(Driver {
+                name: "worker-b".into(),
+                id: None,
+                conversation: Some("conv-old-lead".into()),
+            }),
+            ..parked()
+        };
+        let wake = wake_of(decide(&settled(Outcome::Failed), &snapshot, &routes));
+        assert_eq!((wake.bot.as_str(), wake.conversation), ("bot-b", None));
+        let question = wake_of(decide(
+            &needs_input(InputKind::UserInput),
+            &snapshot,
+            &routes,
+        ));
+        assert_eq!(question.conversation, None);
     }
 
     #[test]
