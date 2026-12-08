@@ -6,6 +6,14 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const EXITED: &str = " exited ";
+
+/// True for the error of a program that ran and said no, as opposed to one that could not start,
+/// timed out, or answered in a way we could not read.
+pub fn refused(error: &str) -> bool {
+    error.contains(EXITED)
+}
+
 pub fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(args)
@@ -54,7 +62,7 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, Stri
         return Ok(stdout);
     }
     Err(format!(
-        "{program} exited {status}: {}",
+        "{program}{EXITED}{status}: {}",
         stderr.trim().lines().next().unwrap_or("")
     ))
 }

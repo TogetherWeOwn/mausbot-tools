@@ -107,6 +107,12 @@ pub struct State {
     pub held: Vec<HeldWake>,
     #[serde(default)]
     pub outbox: Vec<Queued>,
+    /// Start of the last tick that polled every stream and lost nothing.
+    #[serde(default)]
+    pub synced_ms: Option<i64>,
+    /// Set when T3's feed may have dropped events, to the last clean tick. Cleared by a full reconcile.
+    #[serde(default)]
+    pub gap_from_ms: Option<i64>,
 }
 
 impl State {
@@ -127,6 +133,12 @@ impl State {
             path,
             &serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
         )
+    }
+
+    /// Notes that events may be missing, keeping the earliest start of the gap.
+    pub fn mark_gap(&mut self, now_ms: i64) {
+        self.gap_from_ms
+            .get_or_insert(self.synced_ms.unwrap_or(now_ms));
     }
 
     pub fn count_today(&mut self, now_ms: i64) -> &mut DayCounts {

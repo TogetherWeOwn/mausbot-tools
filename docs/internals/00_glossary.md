@@ -8,3 +8,4 @@
 - **Conversation**: an OpenMausBot conversation (a task) inside a bot. It is the unit a wake is delivered to.
 - **Card**: an item in a thread's activity that waits for a person: a secret, link, handoff or feedback request. T3 sends no event for it, so t3-wake looks for it.
 - **Wake**: what `t3-wake` tells a bot about one stop. Wakes for the same conversation that are due together share one message.
+- **Gap**: a stretch when T3's event feed may have dropped events: polls failed, or a poll came back `truncated`. A gap is closed by a reconcile pass, which decides again each stop and question T3 still shows since the gap began.

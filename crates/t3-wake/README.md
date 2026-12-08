@@ -23,6 +23,10 @@ Every row that names a lead falls back to the default bot when the project has n
 
 More than 6 wakes for one thread in an hour become one notice. Later stops are held, only the latest per thread, and t3-wake sends it once the thread's hour window has room, unless a newer run has started or the question was answered by then. Held stops are kept in `state.json`, so a restart does not lose them.
 
+After a failed poll or a `truncated` poll, t3-wake lists the threads whose latest run settled since the last clean tick, plus the questions still waiting, and decides each as if the feed had delivered it. A stop already sent is skipped. The log line is `reconcile since=… queued=… complete=…`.
+
+A wake whose bot refuses it twice (`openmausbot send` exits non-zero; a timeout does not count) goes to the `default` bot instead, logged as `via=fallback`, under the same send id.
+
 ## What a wake says
 
 A wake carries the facts a bot needs to act without reading the thread. Its first line keeps the shape `[t3-wake] thread <id> run <n> <kind>/<outcome> in <project>: <title>`, then come:

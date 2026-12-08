@@ -67,6 +67,25 @@ pub struct Card {
     pub updated_ms: Option<i64>,
 }
 
+/// A thread from `t3_thread_list`, for the reconcile pass.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListedThread {
+    pub thread_id: String,
+    pub project_id: String,
+    pub status: String,
+    pub latest_run_id: Option<String>,
+    pub updated_ms: i64,
+}
+
+/// A question or approval that a run still waits on, as the activity view shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WaitingRequest {
+    /// Equal to the `requestId` of the event T3 sent for it.
+    pub request_id: String,
+    pub kind: InputKind,
+    pub updated_ms: Option<i64>,
+}
+
 /// Card types that wait for a person and that `pendingRequestCount` and the events feed miss.
 const CARD_TYPES: [&str; 4] = [
     "secret_request",
@@ -223,6 +242,49 @@ impl Mcp {
             }
         }
         Ok(threads)
+    }
+
+    /// Top-level threads in any of `statuses`, newest update first, down to `updated_since_ms`.
+    pub fn list_threads(
+        &self,
+        statuses: &[&str],
+        updated_since_ms: Option<i64>,
+    ) -> Result<Vec<ListedThread>, McpError> {
+        let mut threads = Vec::new();
+        let mut cursor: Option<Value> = None;
+        for _ in 0..20 {
+            let mut args = json!({"allProjects": true, "statuses": statuses, "limit": 100});
+            if let Some(cursor) = cursor.take() {
+                args["cursor"] = cursor;
+            }
+            let page = self.call_tool("t3_thread_list", args)?;
+            let listed = parse_listed_threads(&page);
+            let reached_end = updated_since_ms
+                .is_some_and(|since| listed.last().is_some_and(|t| t.updated_ms < since));
+            threads.extend(listed);
+            match page.get("nextCursor") {
+                Some(next) if !next.is_null() && !reached_end => cursor = Some(next.clone()),
+                _ => break,
+            }
+        }
+        if let Some(since) = updated_since_ms {
+            threads.retain(|thread| thread.updated_ms >= since);
+        }
+        Ok(threads)
+    }
+
+    /// When the run settled, from the thread's header.
+    pub fn run_settled_ms(&self, thread_id: &str, run_id: &str) -> Result<Option<i64>, McpError> {
+        let page = self.read_thread(
+            json!({"threadId": thread_id, "view": "messages", "limit": 1, "maxCharsPerItem": 1, "runLimit": 1}),
+        )?;
+        Ok(parse_run_settled_ms(&page, run_id))
+    }
+
+    /// The questions and approvals the thread's newest activity shows still waiting.
+    pub fn waiting_requests(&self, thread_id: &str) -> Result<Vec<WaitingRequest>, McpError> {
+        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 1, "runLimit": 1}))?;
+        Ok(parse_waiting_requests(&page))
     }
 
     /// The cards a person must answer that the thread's newest activity shows still waiting.
@@ -436,6 +498,93 @@ fn parse_live_threads(page: &Value) -> Vec<LiveThread> {
                     .unwrap_or_default()
                     .to_owned(),
                 item_count: thread.get("itemCount")?.as_u64()?,
+            })
+        })
+        .collect()
+}
+
+fn parse_listed_threads(page: &Value) -> Vec<ListedThread> {
+    page.get("threads")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|thread| {
+            thread.get("relationshipToParent").and_then(Value::as_str) != Some("subagent")
+        })
+        .filter_map(|thread| {
+            let text = |key: &str| thread.get(key).and_then(Value::as_str).map(str::to_owned);
+            Some(ListedThread {
+                thread_id: text("threadId")?,
+                project_id: text("projectId").unwrap_or_default(),
+                status: text("status")?,
+                latest_run_id: text("latestRunId"),
+                updated_ms: parse_iso_ms(&text("updatedAt")?)?,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_run_settled_ms(page: &Value, run_id: &str) -> Option<i64> {
+    page.get("recentRuns")?
+        .as_array()?
+        .iter()
+        .find(|run| run.get("runId").and_then(Value::as_str) == Some(run_id))?
+        .get("completedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_ms)
+}
+
+/// An activity item's id is `turn-item:runtime-request:` and the event's `requestId`, percent-encoded
+/// once more. Anything else is passed on as it is.
+fn request_id_of(item_id: &str) -> String {
+    let Some(encoded) = item_id.strip_prefix("turn-item:runtime-request:") else {
+        return item_id
+            .strip_prefix("turn-item:")
+            .unwrap_or(item_id)
+            .to_owned();
+    };
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_waiting_requests(page: &Value) -> Vec<WaitingRequest> {
+    page.get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("waiting"))
+        .filter_map(|item| {
+            let kind = match item.get("type").and_then(Value::as_str)? {
+                "user_input_request" => InputKind::UserInput,
+                "approval_request" => InputKind::Approval,
+                _ => return None,
+            };
+            let item_id = item.get("itemId").and_then(Value::as_str)?;
+            Some(WaitingRequest {
+                request_id: request_id_of(item_id),
+                kind,
+                updated_ms: item
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_ms),
             })
         })
         .collect()
@@ -867,6 +1016,43 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn a_waiting_question_has_the_request_id_its_event_carries() {
+        let item = |kind: &str, tool: &str, updated: Option<&str>| {
+            let id = format!(
+                "turn-item:runtime-request:runtime-request%3Aprovider%3Aturn%253Arun%3Anative-request%3A{tool}%3Aabc"
+            );
+            let mut item = json!({"type": kind, "status": "waiting", "itemId": id});
+            if let Some(updated) = updated {
+                item["updatedAt"] = json!(updated);
+            }
+            item
+        };
+        let page = json!({"items": [
+            item("user_input_request", "tool-1", Some("2026-12-08T03:25:00.000Z")),
+            item("approval_request", "tool-2", None),
+            {"type": "user_input_request", "status": "completed", "itemId": "turn-item:runtime-request:x"},
+            {"type": "secret_request", "status": "waiting", "itemId": "turn-item:secret-request:a"},
+        ]});
+        let seen: Vec<(String, InputKind)> = parse_waiting_requests(&page)
+            .into_iter()
+            .map(|r| (r.request_id, r.kind))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "runtime-request:provider:turn%3Arun:native-request:tool-1:abc".into(),
+                    InputKind::UserInput
+                ),
+                (
+                    "runtime-request:provider:turn%3Arun:native-request:tool-2:abc".into(),
+                    InputKind::Approval
+                )
+            ]
+        );
+    }
+
     #[test]
     fn only_cards_still_waiting_count_and_live_lists_skip_subagents() {
         let page = json!({"items": [
