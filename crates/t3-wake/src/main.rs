@@ -523,6 +523,9 @@ fn handle(
         decision = decide(event, &snapshot, routes);
     }
     log_decision(event, &decision);
+    if decision == Decision::Skip(Skip::MergedNoQuestion) {
+        log!("{}", skip_audit(&event.thread_id, &snapshot.facts));
+    }
     let Decision::Wake(wake) = decision else {
         return Ok(true);
     };
@@ -845,6 +848,30 @@ fn event_label(event: &Event) -> String {
     }
 }
 
+/// One audit line per merged-no-question skip (owner 2026-12-08): which pull requests were
+/// done and the tail of the last message, so a missed question can be found later.
+fn skip_audit(thread_id: &str, facts: &Facts) -> String {
+    let prs: Vec<String> = facts
+        .pull_requests
+        .iter()
+        .map(|pr| format!("{}#{}:{:?}", pr.repository, pr.number, pr.state))
+        .collect();
+    let last = facts.last_message.as_deref().unwrap_or("");
+    let tail: String = last
+        .chars()
+        .rev()
+        .take(160)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!(
+        "skip-audit reason=merged_no_question thread={thread_id} prs={} last_tail={:?}",
+        prs.join(","),
+        tail.replace('\n', " ")
+    )
+}
+
 fn log_decision(event: &Event, decision: &Decision) {
     let verdict = match decision {
         Decision::Wake(wake) => format!("wake({})", wake.kind.as_str()),
@@ -1031,6 +1058,24 @@ mod tests {
     }
     use crate::decide::Route;
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_merged_no_question_skip_logs_its_prs_and_the_last_message_tail() {
+        let facts = Facts {
+            last_message: Some("Merged and deployed.\nNothing left.".into()),
+            pull_requests: vec![crate::decide::PullRequest {
+                repository: "TogetherWeOwn/x".into(),
+                number: 7,
+                state: crate::decide::PrState::Merged,
+                checks: None,
+            }],
+            ..Facts::default()
+        };
+        let line = skip_audit("mcp:t1", &facts);
+        assert!(line.contains("reason=merged_no_question thread=mcp:t1"));
+        assert!(line.contains("prs=TogetherWeOwn/x#7:Merged"));
+        assert!(line.contains("Merged and deployed. Nothing left."));
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
