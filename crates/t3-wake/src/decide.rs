@@ -1448,4 +1448,19 @@ mod tests {
             "aws is matched as a word, not inside draws"
         );
     }
+
+    #[test]
+    fn the_example_config_sets_every_field() {
+        let Routes {
+            default,
+            approval,
+            projects,
+            bots,
+            secrets_vault,
+        } = serde_json::from_str(include_str!("../routes.example.json")).unwrap();
+        assert!(default.is_some() && approval.is_some() && secrets_vault.is_some());
+        assert!(!bots.is_empty());
+        let Route { bot, name } = projects.into_values().next().unwrap();
+        assert!(!bot.is_empty() && name.is_some());
+    }
 }
