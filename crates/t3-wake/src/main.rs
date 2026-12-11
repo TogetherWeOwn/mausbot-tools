@@ -128,7 +128,7 @@ fn run() -> Result<(), String> {
                 Ok((ms, done)) => {
                     clean &= done;
                     next_poll_ms = next_poll_ms.min(ms);
-                    flush_outbox(&config, &mcp, &routes, &mut state);
+                    flush_outbox(&config, &mcp, &routes, &mut state, openmausbot::send);
                 }
                 Err(McpError::Unauthorized) => {
                     log!("T3 rejected the token (401)");
@@ -160,7 +160,7 @@ fn run() -> Result<(), String> {
             Err(why) => log!("card scan failed: {why}"),
         }
         flush_held(&config, &mcp, &mut state);
-        flush_outbox(&config, &mcp, &routes, &mut state);
+        flush_outbox(&config, &mcp, &routes, &mut state, openmausbot::send);
         follow_up(&mcp, &mut state);
         report_days(&mut state);
         if !config.dry_run {
@@ -602,7 +602,13 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
     }
 }
 
-fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
+fn flush_outbox(
+    config: &Config,
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+) {
     for mut batch in state.take_due(now_ms()) {
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
             let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
@@ -644,9 +650,8 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
             &first.bot,
             &first.thread_id,
             first.conversation.as_deref(),
-            &send_id,
-            &text,
             || new_title(mcp, &first.thread_id),
+            |task| send(&first.bot, task, &send_id, &text),
         );
         match sent {
             Ok((conversation, to)) => {
@@ -872,17 +877,13 @@ fn deliver(
     bot: &str,
     thread_id: &str,
     driver_conversation: Option<&str>,
-    send_id: &str,
-    text: &str,
     title: impl FnOnce() -> String,
+    send: impl FnOnce(Task) -> Result<String, String>,
 ) -> Result<(String, &'static str), String> {
     let target = Target::pick(state, bot, thread_id, driver_conversation);
     let sent = match &target.conversation {
-        Some(id) => openmausbot::send(bot, Task::Existing(id), send_id, text),
-        None => {
-            let title = title();
-            openmausbot::send(bot, Task::New { title: &title }, send_id, text)
-        }
+        Some(id) => send(Task::Existing(id)),
+        None => send(Task::New { title: &title() }),
     };
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
     if target.to != "driver" {
@@ -915,9 +916,14 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     }
     let id = decide::send_id(WakeKind::Approval, "t3-wake-auth", &today);
     let text = "[t3-wake] T3 rejected the t3-wake token (401). No wakes until it is reissued: t3 auth session issue --scope orchestration:read --subject mcp-client, then replace ~/.config/t3-wake/token.";
-    let sent = deliver(state, bot, "t3-wake", None, &id, text, || {
-        "T3: t3-wake alerts".to_owned()
-    });
+    let sent = deliver(
+        state,
+        bot,
+        "t3-wake",
+        None,
+        || "T3: t3-wake alerts".to_owned(),
+        |task| openmausbot::send(bot, task, &id, text),
+    );
     match sent {
         Ok(_) => state.last_auth_alert_day = Some(today),
         Err(why) => log!("auth alert not sent: {why}"),
@@ -978,16 +984,19 @@ mod tests {
         url: String,
         up: Arc<AtomicBool>,
         truncated: Arc<AtomicBool>,
+        just_settled: Arc<AtomicBool>,
     }
 
     fn fake_t3() -> FakeT3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let (up, truncated) = (
+        let (up, truncated, just_settled) = (
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
-        let (is_up, is_truncated) = (up.clone(), truncated.clone());
+        let (is_up, is_truncated, is_just_settled) =
+            (up.clone(), truncated.clone(), just_settled.clone());
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut request = Vec::new();
@@ -1012,7 +1021,11 @@ mod tests {
                 };
                 let (status, reply) = if is_up.load(Ordering::SeqCst) {
                     let request: Value = serde_json::from_str(&body).unwrap_or_default();
-                    let result = answer(&request, is_truncated.load(Ordering::SeqCst));
+                    let result = answer(
+                        &request,
+                        is_truncated.load(Ordering::SeqCst),
+                        is_just_settled.load(Ordering::SeqCst),
+                    );
                     (
                         "200 OK",
                         json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
@@ -1027,17 +1040,24 @@ mod tests {
                 );
             }
         });
-        FakeT3 { url, up, truncated }
+        FakeT3 {
+            url,
+            up,
+            truncated,
+            just_settled,
+        }
     }
 
-    fn answer(request: &Value, truncated: bool) -> Value {
+    fn answer(request: &Value, truncated: bool, just_settled: bool) -> Value {
         let tool_text =
             |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}]});
-        let minute_ago = format_iso(now_ms() - 60_000);
+        let settled_at = format_iso(now_ms() - if just_settled { 0 } else { 60_000 });
         let params = &request["params"];
         match request["method"].as_str().unwrap_or_default() {
             "events/poll" => {
-                json!({"cursor": "c2", "events": [], "truncated": truncated, "hasMore": false, "nextPollMs": 30000})
+                let stop = json!({"eventId": "e-1", "name": "thread.run_settled", "data": {"threadId": "t-1", "projectId": "p-1", "runId": RUN, "outcome": "completed", "occurredAt": settled_at}});
+                let events = if just_settled { vec![stop] } else { vec![] };
+                json!({"cursor": "c2", "events": events, "truncated": truncated, "hasMore": false, "nextPollMs": 30000})
             }
             _ => match params["name"].as_str().unwrap_or_default() {
                 "t3_thread_list" => {
@@ -1048,19 +1068,21 @@ mod tests {
                         ("t-1", "completed")
                     };
                     tool_text(
-                        json!({"threads": [{"threadId": id, "projectId": "p-1", "status": status, "latestRunId": RUN, "updatedAt": minute_ago, "relationshipToParent": null, "itemCount": 5}]}),
+                        json!({"threads": [{"threadId": id, "projectId": "p-1", "status": status, "latestRunId": RUN, "updatedAt": settled_at, "relationshipToParent": null, "itemCount": 5}]}),
                     )
                 }
-                "list_thread_pull_requests" => tool_text(json!({"pullRequests": []})),
+                "list_thread_pull_requests" => {
+                    json!({"content": [{"type": "text", "text": "unavailable"}], "isError": true})
+                }
                 _ => {
                     let activity = params["arguments"]["view"] == "activity";
                     let item = if activity {
-                        json!({"type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": minute_ago})
+                        json!({"type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
                     } else {
                         json!({"type": "assistant_message", "runId": RUN, "text": "Two questions for the owner."})
                     };
                     tool_text(
-                        json!({"thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": minute_ago}], "items": [item]}),
+                        json!({"thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": settled_at}], "items": [item]}),
                     )
                 }
             },
@@ -1232,5 +1254,79 @@ mod tests {
         assert!(pass(false, &mut decided));
         assert_eq!(handled, ["e2", "e3"]);
         assert!(decided.is_empty());
+    }
+
+    #[test]
+    fn a_stop_not_yet_decided_keeps_the_cursor_and_the_gap_where_they_are() {
+        let t3 = fake_t3();
+        t3.just_settled.store(true, Ordering::SeqCst);
+        let mcp = Mcp::new(t3.url.clone(), "token".into());
+        let mut state = State {
+            synced_ms: Some(now_ms() - 600_000),
+            ..State::default()
+        };
+        state
+            .cursors
+            .insert("thread.run_settled".into(), "c1".into());
+        assert!(!poll_run_settled(&mcp, &mut state).unwrap().1);
+        assert_eq!(state.cursors["thread.run_settled"], "c1");
+        state.mark_gap(now_ms());
+        reconcile_now(&mcp, &mut state);
+        assert!(
+            state.gap_from_ms.is_some(),
+            "a stop still settling keeps the gap open"
+        );
+    }
+
+    #[test]
+    fn an_event_that_keeps_failing_is_given_up_so_the_feed_moves_on() {
+        let (mut state, mut attempts) = (State::default(), HashMap::new());
+        let mut fail = || give_up_or_retry(&mut state, &mut attempts, "e-1", "t-1", "unreadable");
+        assert!((0..10).any(|_| fail()));
+    }
+
+    #[test]
+    fn a_message_is_on_disk_before_it_is_sent_and_a_drivers_conversation_is_never_stored() {
+        let dir = env::temp_dir().join(format!("t3-wake-flush-{}", std::process::id()));
+        let config = Config {
+            config_dir: dir.clone(),
+            state_path: dir.join("state.json"),
+            heartbeat_path: dir.join("heartbeat"),
+            url: String::new(),
+            dry_run: false,
+            once: true,
+        };
+        let mut state = State::default();
+        state.queue(Queued {
+            wake: Wake {
+                bot: "bot-b".into(),
+                via: Some(Via::Driver),
+                kind: WakeKind::Question,
+                thread_id: "t-1".into(),
+                run_id: None,
+                request_id: Some("r-1".into()),
+                send_id: "sid-1".into(),
+                text: "[t3-wake] question".into(),
+                conversation: Some("conv-d".into()),
+            },
+            event_ms: 0,
+            notice: false,
+            attempts: 0,
+            sent_as: None,
+        });
+        let mcp = Mcp::new(String::new(), String::new());
+        flush_outbox(&config, &mcp, &routes(), &mut state, |_, _, send_id, _| {
+            let saved = State::load(&config.state_path).unwrap();
+            let ids: Vec<_> = saved.outbox.iter().map(|q| q.sent_as.as_deref()).collect();
+            assert_eq!(
+                ids,
+                [Some(send_id)],
+                "a crash after the send must resend this id"
+            );
+            Ok("conv-d".into())
+        });
+        assert_eq!(state.wakes.len(), 1);
+        assert!(state.conversations.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

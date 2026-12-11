@@ -91,8 +91,8 @@ pub enum Checks {
 }
 
 impl Snapshot {
-    /// Settled, archived and snoozed are inbox marks, not work: T3 settles a finished thread itself,
-    /// so they never count against this.
+    /// Stopped, and nothing inside T3 will wake the thread again. Settled, archived and snoozed are
+    /// inbox marks, not work: T3 settles a finished thread itself, so they never count against this.
     pub fn parked(&self) -> bool {
         self.active_run_id.is_none()
             && self.pending_request_count == 0
@@ -511,6 +511,7 @@ pub fn secret_route(label: &str, reason: Option<&str>, routes: &Routes) -> Secre
     SecretRoute::Owner("it names no service of ours".to_owned())
 }
 
+/// T3 gives a card's item id (`turn-item:…`) where a runtime request has its request id.
 pub fn is_card_request(request_id: &str) -> bool {
     request_id.starts_with("turn-item:")
 }
@@ -1182,6 +1183,11 @@ mod tests {
         assert_eq!(&seen[..6], &[Cap::Send; 6]);
         assert_eq!(seen[6], Cap::NoticeOnly);
         assert_eq!(&seen[7..], &[Cap::Hold; 2]);
+        let (_, notice) = cap_notice(THREAD, 0, "[t3-wake] the stop it stands for");
+        assert!(
+            notice.ends_with("\n[t3-wake] the stop it stands for"),
+            "{notice}"
+        );
     }
 
     #[test]
@@ -1358,6 +1364,13 @@ mod tests {
         assert!(
             wake.text
                 .contains("tell the thread to fetch item \"Project A prod service key\" from 1Password vault \"Threads\"")
+        );
+        let long = ["Project A prod service key"; 6].join(" ");
+        let wake = wake_of(decide(&card("secret_request", &long), &snapshot, &vault));
+        assert!(
+            wake.text.contains(&format!("an item titled \"{long}\"")),
+            "a label longer than a title must reach the bot whole: {}",
+            wake.text
         );
         let blank = Routes {
             secrets_vault: Some(" ".into()),

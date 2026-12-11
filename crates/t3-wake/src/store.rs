@@ -402,6 +402,14 @@ mod tests {
         assert_eq!(loaded.cursors["thread.run_settled"], "abc.1");
         assert_eq!(loaded.wakes.len(), 1);
         assert!(!path.with_extension("tmp").exists());
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        state.cursors.clear();
+        assert!(state.save(&path, 0).is_err());
+        let kept = State::load(&path).unwrap();
+        assert_eq!(
+            kept.cursors["thread.run_settled"], "abc.1",
+            "a failed write leaves the old file whole"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -568,6 +576,16 @@ mod tests {
         let mut state = State::default();
         state.queue(queued("t1", Some("conv-1"), Parked, 1_000));
         assert_eq!(state.wakes_for_thread_since("t1", 0), 1);
+        state.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            notice: true,
+            ..WakeRecord::default()
+        });
+        assert_eq!(
+            state.wakes_for_thread_since("t1", 0),
+            2,
+            "a sent notice counts too"
+        );
         assert!(state.already_sent("send-t1-1000"));
         let dir = std::env::temp_dir().join(format!("t3-wake-outbox-{}", std::process::id()));
         let path = dir.join("state.json");

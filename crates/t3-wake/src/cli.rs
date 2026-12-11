@@ -75,4 +75,11 @@ mod tests {
         );
         assert_eq!(out.map(|s| s.len()), Ok(300_000));
     }
+
+    #[test]
+    fn thread_text_reaches_the_program_as_one_argument_and_no_shell_reads_it() {
+        let text = "$(echo x) `echo y` \"; echo z\" '|' \\";
+        let out = run("printf", &["%s", text], Duration::from_secs(10));
+        assert_eq!(out.as_deref(), Ok(text));
+    }
 }
