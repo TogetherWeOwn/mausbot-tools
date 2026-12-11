@@ -1,6 +1,3 @@
-//! The only module that runs the `openmausbot` CLI. A wake always names its conversation: an
-//! existing one by id, or a new one by title. There is no path that sends to `current`.
-
 use std::time::Duration;
 
 use serde_json::Value;

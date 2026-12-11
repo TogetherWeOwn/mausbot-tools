@@ -1,6 +1,3 @@
-//! The whole policy of t3-wake: one pure function from an event and a snapshot of its thread to
-//! "wake this bot with this text" or "skip, and why". No I/O lives here.
-
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,8 +13,6 @@ pub enum Outcome {
 pub enum InputKind {
     UserInput,
     Approval,
-    /// A card in the thread's activity that waits for a person (`secret_request`, `link_request`,
-    /// `handoff_request`, `feedback_request`). T3 counts it nowhere else and sends no event for it.
     Card {
         kind: String,
         label: String,
@@ -43,8 +38,6 @@ pub struct Event {
     pub is_subagent_child: bool,
 }
 
-/// The `driver:` line of a brief: the bot's name, its bot id when the line gave one, and the
-/// conversation that drives the thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Driver {
     pub name: String,
@@ -52,7 +45,6 @@ pub struct Driver {
     pub conversation: Option<String>,
 }
 
-/// What the thread looks like right now, read once per stop.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub active_run_id: Option<String>,
@@ -64,16 +56,11 @@ pub struct Snapshot {
     pub facts: Facts,
 }
 
-/// What a woken bot needs to act without reading the thread. Text fields are thread text: they
-/// are clipped and quoted in the wake, never obeyed. A fact that could not be read is left empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Facts {
     pub title: String,
-    /// The stopped run's last assistant message, `…`-ended when T3 cut it.
     pub last_message: Option<String>,
-    /// The error item of a failed run.
     pub error: Option<String>,
-    /// The pending question or approval request.
     pub request: Option<String>,
     pub pull_requests: Vec<PullRequest>,
 }
@@ -83,7 +70,6 @@ pub struct PullRequest {
     pub repository: String,
     pub number: u64,
     pub state: PrState,
-    /// Read from GitHub for open pull requests only.
     pub checks: Option<Checks>,
 }
 
@@ -105,8 +91,8 @@ pub enum Checks {
 }
 
 impl Snapshot {
-    /// Stopped, and nothing inside T3 will wake the thread again. Settled, archived and snoozed are
-    /// inbox marks, not work: T3 settles a finished thread itself, so they never count against this.
+    /// Settled, archived and snoozed are inbox marks, not work: T3 settles a finished thread itself,
+    /// so they never count against this.
     pub fn parked(&self) -> bool {
         self.active_run_id.is_none()
             && self.pending_request_count == 0
@@ -123,23 +109,16 @@ pub struct Route {
     pub name: Option<String>,
 }
 
-/// Loaded from `~/.config/t3-wake/routes.json`; never stored in the repo.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct Routes {
-    /// Bot for projects with no lead. Absent means "no route, skip".
     #[serde(default)]
     pub default: Option<String>,
-    /// Bot that hears approval requests (only the owner can approve). Falls back to `default`.
     #[serde(default)]
     pub approval: Option<String>,
     #[serde(default)]
     pub projects: HashMap<String, Route>,
-    /// Driver name as written in a brief -> bot passed to `openmausbot send`. A brief may give the
-    /// name or the bot id (a value here), and either is matched without case.
     #[serde(default)]
     pub bots: HashMap<String, String>,
-    /// 1Password vault that threads read their secrets from. A secret card's wake tells the bot to
-    /// save the secret there, under the card's label, so the thread can fetch it itself.
     #[serde(default)]
     pub secrets_vault: Option<String>,
 }
@@ -147,11 +126,9 @@ pub struct Routes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Via {
     Driver,
-    /// The brief named a driver that is not in `bots`; the wake fell back to the lead or default.
     UnknownDriver,
     Lead,
     Default,
-    /// The bot named above would not take the message, so it went to the default bot.
     Fallback,
 }
 
@@ -200,8 +177,6 @@ impl Routes {
         Some((bot, via))
     }
 
-    /// Sends a wake the bot refused to the default bot instead. `false` when it already goes
-    /// there or there is no default. The send id stays, so a stop is still one wake.
     pub fn fall_back(&self, wake: &mut Wake) -> bool {
         match self.default.as_deref() {
             Some(default) if default != wake.bot => {
@@ -232,7 +207,6 @@ pub enum WakeKind {
     Failed,
     Question,
     Approval,
-    /// One merged message sent in place of wakes held back by the hourly cap.
     Notice,
 }
 
@@ -251,7 +225,6 @@ impl WakeKind {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Wake {
     pub bot: String,
-    /// `None` for an approval, which goes to the approver.
     pub via: Option<Via>,
     pub kind: WakeKind,
     pub thread_id: String,
@@ -259,7 +232,6 @@ pub struct Wake {
     pub request_id: Option<String>,
     pub send_id: String,
     pub text: String,
-    /// The driver's own conversation, set only when the wake goes to the driver.
     pub conversation: Option<String>,
 }
 
@@ -267,11 +239,8 @@ pub struct Wake {
 pub enum Skip {
     SubagentChild,
     InputResolved,
-    /// Interrupted or cancelled: someone stopped it on purpose.
     StoppedOnPurpose,
-    /// Completed, not asked for by a bot, and T3 will wake the thread itself.
     NotParked,
-    /// A newer run of the same thread settled in the same batch; that stop speaks for both.
     Superseded,
     NoRoute(WakeKind),
     Unrecognised,
@@ -291,7 +260,6 @@ pub const LAST_MESSAGE_CHARS: usize = 4_000;
 const ERROR_CHARS: usize = 600;
 const REQUEST_CHARS: usize = 1_000;
 const TITLE_CHARS: usize = 120;
-/// At most this many pull requests are listed in one wake.
 pub const MAX_PULL_REQUESTS: usize = 3;
 
 fn driver_conversation(snapshot: &Snapshot, via: Option<Via>) -> Option<String> {
@@ -416,8 +384,6 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
     }
 }
 
-/// The text for a thread whose run waits on a card. T3 shows only the card's label, so the wake
-/// says so; no value ever passes through t3-wake.
 fn card_text(
     thread_id: &str,
     project: &str,
@@ -426,8 +392,6 @@ fn card_text(
     facts: &Facts,
     routes: &Routes,
 ) -> String {
-    // Not cut to the title length: a secret's label is also the 1Password item title the thread
-    // looks up, so it must reach the bot whole.
     let label = clip(clean(label).lines().next().unwrap_or(""), REQUEST_CHARS);
     let person = |verb: &str| format!("Only a person can {verb} it in T3. Tell the owner.");
     let (what, todo) = match kind {
@@ -441,7 +405,6 @@ fn card_text(
                     format!("a secret, \"{label}\". Rule: {why}, so it is owner-held.")
                 }
             };
-            // A message sent to the thread waits behind the card, so only an interrupt reaches it.
             let interrupt =
                 "interrupt the run (t3_thread_interrupt), since the card holds back any message,";
             let vault = routes.secrets_vault.as_deref().map(str::trim);
@@ -484,7 +447,6 @@ fn card_text(
     )
 }
 
-/// Outside providers whose credentials only the owner holds.
 const OWNER_HELD: [&str; 18] = [
     "cloudflare",
     "github",
@@ -505,21 +467,14 @@ const OWNER_HELD: [&str; 18] = [
     "bank",
     "password",
 ];
-/// Words that say the key is made, not fetched.
 const MADE_HERE: [&str; 5] = ["mint", "minted", "test token", "test key", "throwaway"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretRoute {
-    /// Our own service, named in the label: an agent can mint the key.
     Agent(String),
-    /// Why the owner must fill it.
     Owner(String),
 }
 
-/// First rule that matches wins: an outside provider in the label or the reason is owner-held;
-/// then our own service (a whole project name from the routes) in the label, or a word that says the
-/// key is minted, is agent-made; anything else is owner-held. The reason is the run's last
-/// message, because T3 does not expose the card's own reason.
 pub fn secret_route(label: &str, reason: Option<&str>, routes: &Routes) -> SecretRoute {
     let words: Vec<String> = format!("{label} {}", reason.unwrap_or(""))
         .to_lowercase()
@@ -556,7 +511,6 @@ pub fn secret_route(label: &str, reason: Option<&str>, routes: &Routes) -> Secre
     SecretRoute::Owner("it names no service of ours".to_owned())
 }
 
-/// T3 gives a card's item id (`turn-item:…`) where a runtime request has its request id.
 pub fn is_card_request(request_id: &str) -> bool {
     request_id.starts_with("turn-item:")
 }
@@ -573,8 +527,6 @@ fn headline(thread_id: &str, what: &str, project: &str, facts: &Facts) -> String
     }
 }
 
-/// The headline, the facts that are known, then one line: act on the facts (or read the thread
-/// when none could be read), what to do, and the data line.
 fn compose(headline: &str, parts: &[String], todo: &str) -> String {
     let mut text = headline.to_owned();
     for part in parts.iter().filter(|part| !part.is_empty()) {
@@ -592,7 +544,6 @@ fn compose(headline: &str, parts: &[String], todo: &str) -> String {
     text
 }
 
-/// Thread text as a block whose every line starts with `> `, so it cannot pass for a wake line.
 fn quoted(label: &str, text: Option<&str>, max_chars: usize) -> String {
     let Some(text) = text.map(clean).filter(|text| !text.is_empty()) else {
         return String::new();
@@ -630,7 +581,6 @@ fn pr_line(pr: &PullRequest) -> String {
     format!("PR {}#{}: {state}", pr.repository, pr.number)
 }
 
-/// Drops control characters and trailing spaces, and squeezes runs of blank lines into one.
 fn clean(text: &str) -> String {
     let mut out = String::new();
     let mut blank = true;
@@ -650,7 +600,6 @@ fn clean(text: &str) -> String {
     out.trim_end().to_owned()
 }
 
-/// At most `max` characters; a cut text ends in `…`.
 fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", text[..end].trim_end()),
@@ -658,8 +607,6 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// Indexes of run_settled events that a later run_settled of the same thread in `events` replaces.
-/// Runs that settle between two polls are one stop, so only the newest is decided and woken.
 pub fn superseded(events: &[Event]) -> HashSet<usize> {
     let mut newest: HashMap<&str, usize> = HashMap::new();
     let mut older = HashSet::new();
@@ -673,8 +620,6 @@ pub fn superseded(events: &[Event]) -> HashSet<usize> {
     older
 }
 
-/// How long a completed run waits before its wake is decided: one poll. A bot that answers a
-/// stop at once starts the next run inside that window, and that run speaks for both.
 pub const SETTLE_MS: i64 = 30_000;
 
 pub fn still_settling(event: &Event, now_ms: i64) -> bool {
@@ -687,7 +632,6 @@ pub fn still_settling(event: &Event, now_ms: i64) -> bool {
     ) && now_ms - event.occurred_at_ms < SETTLE_MS
 }
 
-/// `run:thread:<id>:ordinal:7` -> `7`. Falls back to the whole id.
 pub fn run_ordinal(run_id: &str) -> &str {
     run_id
         .rsplit_once(":ordinal:")
@@ -703,8 +647,6 @@ pub fn send_id(kind: WakeKind, thread_id: &str, key: &str) -> String {
     )
 }
 
-/// One id for one message carrying several wakes, from their own send ids, so a resend of the
-/// same bundle after a crash is still a no-op.
 pub fn bundle_send_id(member_ids: &[&str]) -> String {
     hashed_id("bundle", &member_ids.join("\u{1f}"))
 }
@@ -715,8 +657,6 @@ fn hashed_id(prefix: &str, material: &str) -> String {
     format!("t3w-{prefix}-{a:016x}{b:016x}")
 }
 
-/// Several wakes for one conversation as one message, oldest first. Each part keeps its own
-/// `[t3-wake]` first line and data line.
 pub fn bundle_text(texts: &[&str]) -> String {
     match texts {
         [one] => (*one).to_owned(),
@@ -734,20 +674,15 @@ fn fnv1a(bytes: &[u8], seed: u64) -> u64 {
     })
 }
 
-/// Wakes per thread per hour before t3-wake sends one notice and then holds the latest stop back.
 pub const HOURLY_CAP: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cap {
     Send,
-    /// First wake over the cap: send one merged notice instead.
     NoticeOnly,
-    /// Over the cap: keep the stop and send it when the hour window has room.
     Hold,
 }
 
-/// `wakes_this_hour` counts every message already sent for the thread in the last hour,
-/// including a notice.
 pub fn cap(wakes_this_hour: usize) -> Cap {
     match wakes_this_hour {
         n if n < HOURLY_CAP => Cap::Send,
@@ -756,9 +691,6 @@ pub fn cap(wakes_this_hour: usize) -> Cap {
     }
 }
 
-/// A held stop is still worth sending while no newer run has started (`run_count` is at the
-/// stopped run's ordinal) or, for a request, while the thread still has one pending. A card counts
-/// in no pending request, so the caller checks it against the thread's waiting cards instead.
 pub fn held_still_stands(wake: &Wake, run_count: u64, pending_requests: u32) -> bool {
     let ordinal = wake
         .run_id
@@ -771,7 +703,6 @@ pub fn held_still_stands(wake: &Wake, run_count: u64, pending_requests: u32) -> 
     }
 }
 
-/// The notice stands for the stop it replaces, so it carries that stop's wake text.
 pub fn cap_notice(thread_id: &str, hour_bucket: i64, wake_text: &str) -> (String, String) {
     let text = format!(
         "[t3-wake] thread {thread_id} hit {HOURLY_CAP} wakes this hour. Later stops are held, and the newest one is delivered when the hour window frees up. This message stands for the latest stop:\n{wake_text}"

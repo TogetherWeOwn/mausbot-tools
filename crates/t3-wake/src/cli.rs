@@ -1,6 +1,3 @@
-//! Runs a CLI with a time limit and returns its stdout. Arguments are passed as they are; there
-//! is no shell.
-
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -8,8 +5,6 @@ use std::time::{Duration, Instant};
 
 const EXITED: &str = " exited ";
 
-/// True for the error of a program that ran and said no, as opposed to one that could not start,
-/// timed out, or answered in a way we could not read.
 pub fn refused(error: &str) -> bool {
     error.contains(EXITED)
 }

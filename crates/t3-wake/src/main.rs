@@ -1,9 +1,3 @@
-//! t3-wake: tell the bot that drives a T3 thread when the thread stops.
-//!
-//! It polls T3's MCP Events feed with a read-only token, decides in plain code whether a bot must
-//! hear about each event, and sends one message with `openmausbot send`. It runs no model, never
-//! sends to a thread, and never nudges: a stop is reported once (the send id makes a repeat a no-op).
-
 mod cli;
 mod clock;
 mod decide;
@@ -26,18 +20,14 @@ use mcp::{ListedThread, Mcp, McpError};
 use openmausbot::Task;
 use store::{FOLLOWUP_MS, Queued, State, WakeRecord, days_to_log, summarize};
 
-// Questions first: a settled run's facts can take seconds to read, and a question must not wait.
 const STREAMS: [&str; 3] = [
     "thread.needs_input",
     "thread.run_settled",
     "thread.input_resolved",
 ];
-/// A send that keeps failing is given up after this many ticks, so one bad event cannot block the feed.
 const MAX_ATTEMPTS: u32 = 5;
 const HOUR_MS: i64 = 3_600_000;
-/// Failed sends to a bot before its wake goes to the default bot instead.
 const FALLBACK_AFTER: u32 = 2;
-/// A reconcile pass looks back at most this far, and starts this much before the gap.
 const RECONCILE_MAX_MS: i64 = 24 * HOUR_MS;
 const RECONCILE_MARGIN_MS: i64 = 120_000;
 
@@ -182,7 +172,6 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// A live thread's item count at the last tick, and whether its activity was read at that count.
 struct Quiet {
     item_count: u64,
     read: bool,
@@ -250,8 +239,6 @@ fn scan_cards(
     Ok(())
 }
 
-/// After a gap in T3's feed (failed polls, or `truncated`), decides again every stop and question
-/// since the gap began. Once it has seen them all the gap is closed.
 fn reconcile_gap(
     mcp: &Mcp,
     routes: &Routes,
@@ -275,9 +262,6 @@ fn reconcile_gap(
     Ok(())
 }
 
-/// The decisions the feed would have produced, built from what T3 shows now: the latest run of
-/// each thread that settled since `since_ms`, and each question still waiting. Stops already sent
-/// or queued are skipped. `Ok(false)` means something could not be read, so the gap stays open.
 fn reconcile(
     mcp: &Mcp,
     routes: &Routes,
@@ -309,7 +293,6 @@ fn reconcile(
             }
         };
         attempts.remove(&key);
-        // A wake sent for the thread since it settled already told a bot where it stands.
         if state
             .wakes
             .iter()
@@ -379,8 +362,6 @@ fn reconciled(thread: &ListedThread, id: String, kind: EventKind, occurred_at_ms
     }
 }
 
-/// Polls one stream until it is empty. The cursor only moves after every event in a batch is done.
-/// The flag is `false` when a batch must be polled again.
 fn drain(
     mcp: &Mcp,
     routes: &Routes,
@@ -416,7 +397,6 @@ fn drain(
     Ok((next_poll_ms, true))
 }
 
-/// What identifies one decision: a settled run of a thread, or else the event.
 fn decided_key(event: &Event) -> String {
     match &event.kind {
         EventKind::RunSettled { run_id, .. } => format!("{}|{run_id}", event.thread_id),
@@ -424,8 +404,6 @@ fn decided_key(event: &Event) -> String {
     }
 }
 
-/// Decides each event of one polled batch. `Ok(false)` means the batch must be polled again, and
-/// an event decided in an earlier pass over it, a skip included, is not decided or logged again.
 fn run_batch(
     events: &[Event],
     decided: &mut HashSet<String>,
@@ -450,7 +428,6 @@ fn run_batch(
     Ok(true)
 }
 
-/// `Ok(true)`: done with this event. `Ok(false)`: try the whole batch again next tick.
 fn handle(
     mcp: &Mcp,
     routes: &Routes,
@@ -574,8 +551,6 @@ fn handle(
     Ok(true)
 }
 
-/// Reads what the wake says beyond the snapshot. A fact that cannot be read is left out and
-/// logged; it never holds a wake back.
 fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
     let thread = &event.thread_id;
     let missing = |what: &str, why: &dyn std::fmt::Display| {
@@ -617,8 +592,6 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
     }
 }
 
-/// Sends each conversation's due wakes as one message. A send that fails is retried next tick,
-/// and given up after `MAX_ATTEMPTS`.
 fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
     for mut batch in state.take_due(now_ms()) {
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
@@ -646,7 +619,6 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
             );
             continue;
         }
-        // Saved before the send, so a crash after it resends this message under the same id.
         for queued in &mut batch {
             queued.sent_as = Some(send_id.clone());
         }
@@ -725,11 +697,8 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
     }
 }
 
-/// A held stop is given up on after this long, so one that cannot be sent never lingers.
 const HELD_GIVE_UP_MS: i64 = 4 * HOUR_MS;
 
-/// Sends each stop the hourly cap held back, once its thread has room in the hour window and the
-/// stop still stands. A stop that cannot be checked or sent stays held and is tried next tick.
 fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
     if config.dry_run {
         return;
@@ -788,7 +757,6 @@ fn wants_snapshot(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Completed | Outcome::Failed)
 }
 
-/// `true` once the work is given up on (the caller moves on), `false` to retry next tick.
 fn give_up_or_retry(
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
@@ -856,8 +824,6 @@ fn log_decision(event: &Event, decision: &Decision) {
     );
 }
 
-/// Where one message goes: the driver's own conversation, the one t3-wake made for this bot and
-/// thread, or (`conversation` empty) a new one.
 struct Target {
     to: &'static str,
     conversation: Option<String>,
@@ -891,8 +857,6 @@ impl Target {
     }
 }
 
-/// Sends one message and returns the conversation it landed in and which target was used. A
-/// conversation t3-wake made is remembered; the driver's own is never stored.
 fn deliver(
     state: &mut State,
     bot: &str,
@@ -917,7 +881,6 @@ fn deliver(
     Ok((conversation, target.to))
 }
 
-/// `T3: ` and the first line of the thread's title, or its id when T3 gives no title.
 fn new_title(mcp: &Mcp, thread_id: &str) -> String {
     let title = match mcp.thread_state(thread_id) {
         Ok(thread) => thread.title,
@@ -932,7 +895,6 @@ fn new_title(mcp: &Mcp, thread_id: &str) -> String {
     }
 }
 
-/// Once a day at most, tell the approval bot that the token no longer works.
 fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     let today = day_of(now_ms());
     let Some(bot) = routes.approval.as_ref().or(routes.default.as_ref()) else {
@@ -952,7 +914,6 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     }
 }
 
-/// For each wake whose follow-up window has closed, ask T3 once whether the thread moved on.
 fn follow_up(mcp: &Mcp, state: &mut State) {
     let now = now_ms();
     for record in state
@@ -1003,9 +964,6 @@ mod tests {
 
     const RUN: &str = "run:thread:t-1:ordinal:3";
 
-    /// A stand-in for T3's MCP endpoint on an ephemeral port: `up` false answers 503 to
-    /// everything, `truncated` makes every poll say T3 dropped events. Thread `t-1` finished a
-    /// run a minute ago and `t-2` waits on a question.
     struct FakeT3 {
         url: String,
         up: Arc<AtomicBool>,

@@ -10,7 +10,6 @@
 .t3
 .idea/
 target/
-# Local config and secrets never live in the repo (t3-wake keeps them in ~/.config/t3-wake/).
 *.pre-*
 routes.json
 token

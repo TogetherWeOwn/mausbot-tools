@@ -1,5 +1,3 @@
-//! Epoch-millisecond helpers over the ISO-8601 UTC strings T3 uses. No time crate needed.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
@@ -8,7 +6,6 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -30,7 +27,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// `2026-12-07T17:22:20.606Z` -> epoch ms. Only the `Z` form T3 emits is accepted.
+/// Only the `Z` form T3 emits is accepted.
 pub fn parse_iso_ms(text: &str) -> Option<i64> {
     let text = text.strip_suffix('Z')?;
     let (date, time) = text.split_once('T')?;
@@ -58,7 +55,6 @@ pub fn format_iso(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
-/// `2026-12-07` for the UTC day containing `ms`.
 pub fn day_of(ms: i64) -> String {
     format_iso(ms)[..10].to_owned()
 }
