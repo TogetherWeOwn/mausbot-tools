@@ -453,12 +453,17 @@ fn is_uuid(word: &str) -> bool {
         })
 }
 
+const OPENMAUSBOT_TASK_KEYWORDS: [&str; 2] = ["new", "current"];
+
 fn valid_conversation_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !OPENMAUSBOT_TASK_KEYWORDS
+            .iter()
+            .any(|word| id.eq_ignore_ascii_case(word))
 }
 
 fn parse_live_threads(page: &Value) -> Vec<LiveThread> {
@@ -873,7 +878,7 @@ mod tests {
         assert_eq!(parse_driver("driver: a/b/c"), Some(driver("a", None)));
         let too_long = format!("driver: bot-b/{}", "a".repeat(65));
         assert_eq!(parse_driver(&too_long), Some(driver("bot-b", None)));
-        for bad in ["-rf", "a b", "a;b", "", "_x"] {
+        for bad in ["-rf", "a b", "a;b", "", "_x", "current", "new"] {
             assert_eq!(
                 parse_driver(&format!("driver: bot-b/{bad}")),
                 Some(driver("bot-b", None)),
