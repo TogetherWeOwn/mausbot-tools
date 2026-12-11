@@ -44,7 +44,7 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
         t.next()?.parse().ok()?,
         t.next()?.parse().ok()?,
     );
-    let millis: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
+    let millis: i64 = format!("{frac:0<3}").get(..3)?.parse().ok()?;
     Some(((days_from_civil(y, m, day) * 24 + h) * 60 + mi) * 60_000 + s * 1_000 + millis)
 }
 
@@ -90,5 +90,6 @@ mod tests {
     fn rejects_other_shapes() {
         assert_eq!(parse_iso_ms("2026-12-07 17:22:20"), None);
         assert_eq!(parse_iso_ms("nonsense"), None);
+        assert_eq!(parse_iso_ms("2026-12-07T17:22:20.ab€Z"), None);
     }
 }
