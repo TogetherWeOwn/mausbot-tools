@@ -68,5 +68,4 @@ Most code changes need no documentation change. Agents can read the code.
 - Each tool is a small pure core with a thin edge for I/O. Decisions are pure functions that tests can call; the clock, the filesystem, and the network stay at the edge.
 - One purpose per crate, few dependencies, no framework. Share code between tools only after the second tool needs it. Until then, copy a few lines.
 - Inferred types over annotations.
-- Default to no comment. Write one only for a constraint or external quirk the code can't show, in one to four lines.
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
