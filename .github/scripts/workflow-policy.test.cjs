@@ -87,3 +87,32 @@ test("every job that checks out code does not keep the token unless it pushes", 
     }
   }
 });
+
+const actionsDir = join(__dirname, "..", "actions");
+const actions = readdirSync(actionsDir).map((name) => ({
+  file: `actions/${name}/action.yml`,
+  text: readFileSync(join(actionsDir, name, "action.yml"), "utf8").replace(/^\s*#.*\n/gm, ""),
+}));
+
+test("rust-toolchain.toml alone picks the Rust toolchain", () => {
+  const own = [...workflows, ...actions]
+    .filter(({ text }) => /dtolnay\/rust-toolchain|^\s*toolchain:/m.test(text))
+    .map(({ file }) => file);
+  assert.deepEqual(
+    own,
+    [],
+    "These install their own Rust toolchain, but cargo builds with the one rust-toolchain.toml " +
+      "pins. Run `rustup toolchain install`, which installs that one.",
+  );
+});
+
+test("rust-toolchain.toml lists every target a release builds", () => {
+  const pinned = readFileSync(join(__dirname, "..", "..", "rust-toolchain.toml"), "utf8");
+  const release = workflows.find(({ file }) => file === "release.yml").text;
+  for (const [, target] of release.matchAll(/"target": "([^"]+)"/g)) {
+    assert.ok(
+      pinned.includes(`"${target}"`),
+      `release.yml builds ${target}; add it to targets in rust-toolchain.toml`,
+    );
+  }
+});
