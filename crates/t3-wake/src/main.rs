@@ -50,6 +50,14 @@ impl Config {
         let dir = |var: &str, default: PathBuf| env::var_os(var).map_or(default, PathBuf::from);
         let state_dir = dir("T3_WAKE_STATE_DIR", home.join(".local/state/t3-wake"));
         let args: Vec<String> = env::args().skip(1).collect();
+        if let Some(unknown) = args
+            .iter()
+            .find(|a| !["--dry-run", "--once"].contains(&a.as_str()))
+        {
+            return Err(format!(
+                "unknown argument {unknown}; t3-wake takes --dry-run and --once"
+            ));
+        }
         Ok(Self {
             config_dir: dir("T3_WAKE_CONFIG_DIR", home.join(".config/t3-wake")),
             state_path: state_dir.join("state.json"),
@@ -155,11 +163,13 @@ fn run() -> Result<(), String> {
         flush_outbox(&config, &mcp, &routes, &mut state);
         follow_up(&mcp, &mut state);
         report_days(&mut state);
-        let now = now_ms();
-        if let Err(why) = state.save(&config.state_path, now) {
-            log!("cannot save state: {why}");
+        if !config.dry_run {
+            let now = now_ms();
+            if let Err(why) = state.save(&config.state_path, now) {
+                log!("cannot save state: {why}");
+            }
+            let _ = store::write_atomic(&config.heartbeat_path, now.to_string().as_bytes());
         }
-        let _ = store::write_atomic(&config.heartbeat_path, now.to_string().as_bytes());
         if config.once {
             return Ok(());
         }
