@@ -18,19 +18,16 @@ Agents may start a release themselves (a manual `nightly`, `stable` or `preview`
 
 The version comes from the tag and is stamped into the build in memory. Nothing is committed before the release. After a stable release, the `finalize` job commits `chore(release): prepare vX.Y.Z` to `main` as the Release App, retrying a rebase up to five times, because `main` moves while the job runs.
 
-
 ## One-time setup
 
 1. Create a GitHub App with contents write on this repository. Store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
-2. Create an environment named `production` that admits only `main` and `v*` tags. Publishing and production deploys use it.
-3. Register the trusted publisher (OIDC, no stored token) for the registry this project uses, naming workflow `release.yml` and environment `production`.
-4. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+2. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
 ## Cutting a stable release
 
 1. Confirm the latest nightly is healthy.
 2. Run the workflow with channel `stable` (or push the tag).
-3. Watch `release`, the publish or deploy job, and `finalize`.
+3. Watch `release` and `finalize`.
 
 ## Recovering
 

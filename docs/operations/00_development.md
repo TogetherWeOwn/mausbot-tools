@@ -12,14 +12,7 @@ make setup
 
 ## Commands
 
-| Command | What it runs |
-| --- | --- |
-| `make check` | Everything CI runs, plus `cargo deny` |
-| `make check-changed` | Checks scoped to the crates you changed |
-| `make fmt` | `cargo fmt --all` |
-| `make lint` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `make test` | `cargo test --workspace` (narrow with `TEST_ARGS=<filter>`) |
-| `make build` | Release build of the workspace |
+`make check-changed` runs what CI runs for your change: formatting, clippy, typecheck, tests, and the repository policy tests in `.github/scripts/`. `make check` runs all of it plus `cargo deny`. The [Makefile](../../Makefile) has the rest.
 
 ## Running a tool
 

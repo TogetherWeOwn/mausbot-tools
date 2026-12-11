@@ -7,8 +7,7 @@ Report vulnerabilities privately through GitHub:
 The rest of this file is for agents and maintainers auditing Mausbot Tools or triaging
 reports. It defines who is trusted with what, which boundaries a real finding
 crosses, and what is intended. The reasoning behind each boundary lives in
-[architecture](docs/internals/01_architecture.md),
-in their area.
+[architecture](docs/internals/01_architecture.md).
 
 ## The model in one paragraph
 
