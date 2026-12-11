@@ -9,8 +9,9 @@ if [ -z "$changed" ]; then
   echo "check-changed: nothing changed against $base"
   exit 0
 fi
+make policy
 if ! printf '%s\n' "$changed" | grep -qvE '\.(md|mdx|txt)$|^docs/|^LICENSE'; then
-  echo "check-changed: docs only, nothing to run"
+  echo "check-changed: docs only, Rust checks skipped"
   exit 0
 fi
 

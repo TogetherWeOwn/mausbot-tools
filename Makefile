@@ -4,7 +4,7 @@ TEST_ARGS ?=
 
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged
+.PHONY: setup fmt fmt-check lint typecheck test policy deny build check check-changed staged
 
 setup:
 	cargo fetch --locked
@@ -25,15 +25,18 @@ typecheck:
 test:
 	cargo test --workspace --locked $(TEST_ARGS)
 
+policy:
+	node --test .github/scripts/*.test.cjs
+
 deny:
 	cargo deny check
 
 build:
 	cargo build --workspace --release --locked
 
-check: fmt-check lint typecheck test deny
+check: fmt-check lint typecheck test policy deny
 
 check-changed:
 	bash scripts/check-changed.sh
 
-staged: fmt-check lint
+staged: fmt-check lint policy
