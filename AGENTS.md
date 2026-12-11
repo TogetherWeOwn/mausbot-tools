@@ -14,7 +14,7 @@ These instructions are good defaults, not hard rules. The developer's preference
 
 | Rule | Enforced by |
 | --- | --- |
-| No real bot, conversation or thread id (a UUID) and no `/home/<user>/` path in a tracked file | `.github/scripts/private-data.test.cjs` |
+| No real bot, conversation or thread id (a UUID), no `/home/<user>/` path, and no `routes.json` or `token` in a tracked file | `.github/scripts/private-data.test.cjs` |
 | `rust-toolchain.toml` alone picks the Rust toolchain, for CI and releases too | `.github/scripts/workflow-policy.test.cjs` |
 | Actions pinned to a commit SHA, permissions declared, secrets only in steps | `.github/scripts/workflow-policy.test.cjs` |
 | `routes.example.json` sets every config field | `the_example_config_sets_every_field` in `crates/t3-wake/src/decide.rs` |

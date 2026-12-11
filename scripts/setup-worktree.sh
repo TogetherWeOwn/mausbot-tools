@@ -34,6 +34,7 @@ cd "$worktree"
 git config core.hooksPath .githooks
 cargo fetch --locked 2>&1 | tee "$log"
 
+# shellcheck disable=SC2043
 for file in .env; do
   source_file="$T3CODE_PROJECT_ROOT/$file"
   [ -e "$source_file" ] || [ -L "$source_file" ] || continue

@@ -2,6 +2,7 @@
 all-features = true
 
 [advisories]
+# A yanked crate was withdrawn by its author, usually for a defect.
 yanked = "deny"
 ignore = []
 
@@ -12,6 +13,7 @@ unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
+# `*` accepts any version, including a hijacked one.
 wildcards = "deny"
 
 [sources]

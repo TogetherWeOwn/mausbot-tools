@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { readdirSync, readFileSync } = require("node:fs");
+const { createRequire } = require("node:module");
 const { join } = require("node:path");
 const { test } = require("node:test");
 
@@ -51,7 +52,7 @@ for (const { file, text } of workflows) {
     const top = text.split(/^jobs:\n/m)[0];
     assert.doesNotMatch(top, /secrets\./, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
-      if (/^ {4}uses: /m.test(block)) continue;
+      if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
       const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
       assert.doesNotMatch(env, /secrets\./, `${name} puts a secret in job-level env`);
     }
@@ -104,6 +105,11 @@ test("rust-toolchain.toml alone picks the Rust toolchain", () => {
     "These install their own Rust toolchain, but cargo builds with the one rust-toolchain.toml " +
       "pins. Run `rustup toolchain install`, which installs that one.",
   );
+  assert.match(
+    readFileSync(join(__dirname, "..", "..", "rust-toolchain.toml"), "utf8"),
+    /^channel = "\d+\.\d+\.\d+"$/m,
+    "Pin an exact Rust version, so every machine and CI build with the same rustc.",
+  );
 });
 
 test("rust-toolchain.toml lists every target a release builds", () => {
@@ -115,4 +121,159 @@ test("rust-toolchain.toml lists every target a release builds", () => {
       `release.yml builds ${target}; add it to targets in rust-toolchain.toml`,
     );
   }
+});
+
+const root = join(__dirname, "..", "..");
+const workflow = (name) => workflows.find(({ file }) => file === name).text;
+
+test("ci.yml: Check needs every other job", () => {
+  const { check, ...others } = jobs(workflow("ci.yml"));
+  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(check)[1].split(",").map((name) => name.trim());
+  assert.deepEqual(
+    needs.filter(Boolean).sort(),
+    Object.keys(others).sort(),
+    "Branch protection requires only Check, so a job Check does not need can fail and still merge.",
+  );
+});
+
+test("CI runs every job for an unknown path, an unreadable diff, and a push to main", () => {
+  const { decide } = require("./ci-changes.cjs");
+  const every = { typecheck: true, build: true, test: true };
+  assert.deepEqual(decide(["somewhere/new.file"], false).outputs, every);
+  assert.deepEqual(decide(null, false).outputs, every);
+  assert.deepEqual(decide(["docs/README.md"], true).outputs, every);
+  const action = actions.find(({ file }) => file === "actions/ci-changes/action.yml").text;
+  assert.match(action, /mode=\(--full\)/, "A push to main is the backstop: it runs every job.");
+});
+
+test("cargo never rewrites Cargo.lock", () => {
+  const local = ["Makefile", ...readdirSync(join(root, "scripts")).map((name) => `scripts/${name}`)];
+  const unlocked = [
+    ...workflows,
+    ...actions,
+    ...local.map((file) => ({ file, text: readFileSync(join(root, file), "utf8") })),
+  ].flatMap(({ file, text }) =>
+    [...text.matchAll(/\bcargo (?:build|check|clippy|test|fetch|run|doc)\b.*/g)]
+      .filter(([command]) => !command.includes("--locked"))
+      .map(([command]) => `${file}: ${command}`),
+  );
+  assert.deepEqual(unlocked, [], "Pass --locked, so a stale Cargo.lock fails instead of being rewritten.");
+});
+
+test("pr-limits.yml labels, comments and closes nothing until PR_LIMITS_ENFORCE is true", () => {
+  for (const [name, block] of Object.entries(jobs(workflow("pr-limits.yml")))) {
+    assert.match(block, /DRY_RUN: \$\{\{ vars\.PR_LIMITS_ENFORCE != 'true'[ }]/, `${name} acts while unset`);
+    assert.match(block, /dryRun: process\.env\.DRY_RUN === "true"/, `${name} ignores DRY_RUN`);
+  }
+});
+
+test("release.yml: a newer run never cancels or drops a release", () => {
+  const text = workflow("release.yml");
+  assert.doesNotMatch(text, /cancel-in-progress: (?!false$)/m, "A canceled publisher leaves a half-published release.");
+  assert.match(text.split(/^jobs:\n/m)[0], /^ {2}queue: max$/m);
+});
+
+test("release.yml: every job waits on resolve_commit, so PAUSE_NIGHTLY skips the whole run", () => {
+  for (const [name, block] of Object.entries(jobs(workflow("release.yml")))) {
+    if (name === "resolve_commit") continue;
+    assert.match(
+      header(block),
+      /needs\.(?:resolve_commit|preflight)\.result == 'success'/,
+      `${name} runs even when resolve_commit is skipped`,
+    );
+  }
+});
+
+test("release.yml tests with the command ci.yml tests with", () => {
+  const command = (file) => /cargo test.*/.exec(jobs(workflow(file)).test)[0];
+  assert.equal(command("release.yml"), command("ci.yml"), "A release must pass the tests CI ran.");
+});
+
+test("release.yml: SHA256SUMS hashes the files the same job uploads", () => {
+  const all = Object.entries(jobs(workflow("release.yml")));
+  const named = (pattern) => all.filter(([, block]) => pattern.test(block)).map(([name]) => name);
+  assert.deepEqual(named(/sha256sum/), named(/action-gh-release@/));
+});
+
+test("release.yml: a preview release stays a draft", () => {
+  const all = Object.values(jobs(workflow("release.yml"))).flatMap(steps);
+  for (const step of all.filter((step) => /--draft=false/.test(step))) {
+    assert.match(step, /release_channel != 'preview'/, "A preview is an unmerged branch; never publish it.");
+  }
+});
+
+const AsyncFunction = (async () => {}).constructor;
+function runScript(file, args) {
+  const [, indent, body] = /^( *)script: \|\n((?:\1 {2}.*\n|[ \t]*\n)*)/m.exec(workflow(file));
+  const source = body.replace(new RegExp(`^${indent} {2}`, "gm"), "");
+  return new AsyncFunction(...Object.keys(args), source)(...Object.values(args));
+}
+
+test("release.yml: a manual stable release builds the latest nightly's commit", async () => {
+  const outputs = {};
+  const nightly = { tagName: "v1.2.3-nightly.20261201.7", isDraft: false, publishedAt: "2026-12-01T09:17:00Z" };
+  const github = {
+    graphql: async () => ({
+      repository: { releases: { pageInfo: { hasNextPage: false }, nodes: [nightly] } },
+    }),
+    rest: {
+      repos: {
+        getCommit: async () => ({ data: { sha: "nightly-commit" } }),
+        compareCommitsWithBasehead: async () => ({ data: { status: "ahead" } }),
+      },
+    },
+  };
+  process.env.DISPATCH_CHANNEL = "stable";
+  try {
+    await runScript("release.yml", {
+      require: createRequire(`${root}/`),
+      github,
+      core: { info() {}, notice() {}, setOutput: (name, value) => (outputs[name] = value) },
+      context: {
+        eventName: "workflow_dispatch",
+        ref: "refs/heads/main",
+        sha: "main-head",
+        repo: { owner: "example", repo: "app" },
+        payload: { repository: { default_branch: "main" } },
+      },
+    });
+  } finally {
+    delete process.env.DISPATCH_CHANNEL;
+  }
+  assert.equal(outputs.ref, "nightly-commit", "Stable ships only a commit nightly users already ran.");
+});
+
+test("issue-vouch.yml closes only a denounced author's newly opened issue", async () => {
+  const closed = [];
+  const labeled = [];
+  const list = "-github:banned spam\ngithub:both\n-github:both spam\n";
+  const issue = (number, login) => ({ number, user: { login }, author_association: "NONE", labels: [] });
+  const github = {
+    paginate: async () => [issue(4, "banned"), issue(5, "stranger")],
+    rest: {
+      repos: { getContent: async () => ({ data: { content: Buffer.from(list).toString("base64") } }) },
+      issues: {
+        addLabels: async ({ issue_number }) => labeled.push(issue_number),
+        removeLabel: async () => {},
+        createComment: async () => {},
+        update: async ({ issue_number }) => closed.push(issue_number),
+      },
+    },
+  };
+  const run = (eventName, action, sender, item) =>
+    runScript("issue-vouch.yml", {
+      github,
+      core: { info() {} },
+      context: {
+        eventName,
+        repo: { owner: "example", repo: "app" },
+        payload: { action, issue: item, sender: { login: sender }, repository: { default_branch: "main" } },
+      },
+    });
+  await run("issues", "opened", "banned", issue(1, "banned"));
+  await run("issues", "reopened", "maintainer", issue(2, "banned"));
+  await run("issues", "opened", "both", issue(3, "both"));
+  await run("push");
+  assert.deepEqual(closed, [1], "A sweep, a maintainer's reopen, or a login listed both ways closes nothing.");
+  assert.ok(!labeled.includes(5), "Unvouched is the default and stays unlabeled.");
 });

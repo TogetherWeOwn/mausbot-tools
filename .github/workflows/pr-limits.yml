@@ -1,5 +1,7 @@
 name: PR Limits
 
+# A sweep reads PR_LIMITS_ENFORCE once when it starts; to stop one, cancel the run.
+
 on:
   pull_request_target:
     types: [opened, reopened]

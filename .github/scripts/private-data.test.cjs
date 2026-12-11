@@ -45,3 +45,11 @@ test("no tracked file holds a path in someone's home directory", () => {
     "A home path names a real user and machine. Write ~/ instead.",
   );
 });
+
+test("no tracked file is real config or a token", () => {
+  assert.deepEqual(
+    files.map(({ file }) => file).filter((file) => /(?:^|\/)(?:routes\.json|token)$/.test(file)),
+    [],
+    "Real config and the token live only in ~/.config/t3-wake/. Commit placeholders in routes.example.json.",
+  );
+});
