@@ -343,7 +343,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                     return Decision::Skip(Skip::StoppedOnPurpose);
                 }
                 Outcome::Other => return Decision::Skip(Skip::Unrecognised),
-                // A failure is a stop nothing in T3 repairs, so it always wakes the driver.
+                // A failure is a stop nothing in T3 repairs, so it wakes parked or not.
                 Outcome::Failed => (WakeKind::Failed, "failed"),
                 Outcome::Completed if snapshot.parked() => (WakeKind::Parked, "completed"),
                 Outcome::Completed => return Decision::Skip(Skip::NotParked),
@@ -516,8 +516,9 @@ pub fn is_card_request(request_id: &str) -> bool {
     request_id.starts_with("turn-item:")
 }
 
-/// `[t3-wake] thread <id> <what> in <project>: <title>`. The first line keeps the shape bots and
-/// scripts already parse; the title is thread text, so only its first line is used.
+/// `[t3-wake] thread <id> <what> in <project>: "<title>"`, or ending `in <project>.` with no
+/// title. The first line keeps the shape bots and scripts already parse; the title is thread
+/// text, so only its first line is used.
 fn headline(thread_id: &str, what: &str, project: &str, facts: &Facts) -> String {
     let title = clean(&facts.title);
     let title = clip(title.lines().next().unwrap_or(""), TITLE_CHARS);
