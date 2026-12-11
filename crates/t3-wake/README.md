@@ -63,7 +63,7 @@ Bots write this line in prose, so these are tolerated as well: `<name> / <conver
 
 A bot that matches neither by name nor by id is ignored for routing, the wake goes to the lead or default bot, and the log shows `via=unknown_driver` with the parsed name, id and conversation. The conversation is dropped then, because t3-wake cannot confirm whose it is. With `bots` empty, t3-wake does not read the first message.
 
-The conversation id is the OpenMausBot conversation the bot drives the thread from. A bot finds its own id as the last component of its task folder, `.../task-workspaces/<bot id>/<conversation id>` (`basename "$PWD"` in a fresh shell, before any `cd`), or as the thread that `list_threads` marks `yours, running`. An id is 1 to 64 letters, digits, `-` or `_`, starting with a letter or digit. Anything else is ignored and the wake takes the dedicated conversation below.
+The conversation id is the OpenMausBot conversation the bot drives the thread from. A bot finds its own id as the last component of its task folder, `.../task-workspaces/<bot id>/<conversation id>` (`basename "$PWD"` in a fresh shell, before any `cd`), or as the thread that `list_threads` marks `yours, running`. An id is 1 to 64 letters, digits, `-` or `_`, starting with a letter or digit, and is not `new` or `current`, which `openmausbot send --task` reads as keywords. Anything else is ignored and the wake takes the dedicated conversation below.
 
 ## Where a wake goes
 

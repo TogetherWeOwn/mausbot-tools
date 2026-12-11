@@ -1,6 +1,3 @@
-//! Reads an open pull request's state and checks with `gh pr view`. Read-only; a failure only
-//! leaves the checks out of the wake.
-
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -8,11 +5,8 @@ use serde_json::Value;
 use crate::cli;
 use crate::decide::{Checks, PrState, PullRequest};
 
-/// All `gh` calls for one wake share this, so checks never hold a wake back for long.
 const BUDGET: Duration = Duration::from_secs(8);
 
-/// Fills in the state and checks of each pull request T3 does not already know to be merged or
-/// closed. `owner/name` repositories only, so nothing from T3 can become a `gh` flag.
 pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
     let deadline = Instant::now() + BUDGET;
     let mut failed = Vec::new();
@@ -79,8 +73,7 @@ pub fn parse_view(view: &Value) -> (PrState, Option<Checks>) {
     (state, checks)
 }
 
-/// Red if any check failed, else pending if any is still running, else green. A check run has
-/// `status` and `conclusion`; a commit status has `state`.
+/// A check run has `status` and `conclusion`; a commit status has `state`.
 fn checks_of(rollup: &[Value]) -> Checks {
     let word = |check: &Value, key: &str| {
         check

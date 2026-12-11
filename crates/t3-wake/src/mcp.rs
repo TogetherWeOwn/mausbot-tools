@@ -1,5 +1,4 @@
-//! The only module that talks to T3. Read-only: `events/poll`, `t3_thread_read` and
-//! `list_thread_pull_requests`. A read from outside a thread acknowledges nothing in T3.
+//! A read from outside a thread acknowledges nothing in T3.
 //!
 //! T3 serves the MCP Events extension on the stateless protocol revision `2026-07-28`. Every
 //! request carries the revision in a header and in `_meta`, plus an `Mcp-Method` header, and an
@@ -19,7 +18,6 @@ const PROTOCOL: &str = "2026-07-28";
 
 #[derive(Debug)]
 pub enum McpError {
-    /// The token was rejected (expired or revoked).
     Unauthorized,
     Failed(String),
 }
@@ -45,11 +43,9 @@ pub struct Poll {
     pub truncated: bool,
     pub has_more: bool,
     pub next_poll_ms: u64,
-    /// Events T3 sent that did not have the fields t3-wake needs.
     pub malformed: usize,
 }
 
-/// Header fields of a thread, for the follow-up check.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LiveThread {
     pub thread_id: String,
@@ -57,7 +53,6 @@ pub struct LiveThread {
     pub item_count: u64,
 }
 
-/// A card that blocks a run until a person answers it in T3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {
     pub item_id: String,
@@ -67,7 +62,6 @@ pub struct Card {
     pub updated_ms: Option<i64>,
 }
 
-/// A thread from `t3_thread_list`, for the reconcile pass.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ListedThread {
     pub thread_id: String,
@@ -77,16 +71,13 @@ pub struct ListedThread {
     pub updated_ms: i64,
 }
 
-/// A question or approval that a run still waits on, as the activity view shows it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WaitingRequest {
-    /// Equal to the `requestId` of the event T3 sent for it.
     pub request_id: String,
     pub kind: InputKind,
     pub updated_ms: Option<i64>,
 }
 
-/// Card types that wait for a person and that `pendingRequestCount` and the events feed miss.
 const CARD_TYPES: [&str; 4] = [
     "secret_request",
     "link_request",
@@ -185,8 +176,6 @@ impl Mcp {
         self.call_tool("t3_thread_read", args)
     }
 
-    /// Reads the thread header (what is still running or awaited right now), its title, and the
-    /// stopped run's last assistant message.
     pub fn snapshot(&self, thread_id: &str, run_id: &str) -> Result<Snapshot, McpError> {
         let mut page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
         if let Some(shown) = hidden_newer(&page) {
@@ -199,7 +188,6 @@ impl Mcp {
         Ok(snapshot)
     }
 
-    /// The error text of a failed run, from its `error` item in the activity view.
     pub fn run_error(&self, thread_id: &str, run_id: &str) -> Result<Option<String>, McpError> {
         let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 600, "runLimit": 1}))?;
         Ok(newest_item(&page, |item| {
@@ -208,7 +196,6 @@ impl Mcp {
         .and_then(item_text))
     }
 
-    /// The thread title and the newest question or approval request in its activity view.
     pub fn request(
         &self,
         thread_id: &str,
@@ -227,8 +214,7 @@ impl Mcp {
         Ok((title_of(&page), request))
     }
 
-    /// Top-level threads with a run in flight, and how many items each has. Live statuses take
-    /// T3's fast path, so this stays cheap to call every tick.
+    /// Live statuses take T3's fast path, so this stays cheap to call every tick.
     pub fn live_threads(&self) -> Result<Vec<LiveThread>, McpError> {
         let mut threads = Vec::new();
         let mut cursor: Option<Value> = None;
@@ -277,7 +263,6 @@ impl Mcp {
         Ok(threads)
     }
 
-    /// When the run settled, from the thread's header.
     pub fn run_settled_ms(&self, thread_id: &str, run_id: &str) -> Result<Option<i64>, McpError> {
         let page = self.read_thread(
             json!({"threadId": thread_id, "view": "messages", "limit": 1, "maxCharsPerItem": 1, "runLimit": 1}),
@@ -285,19 +270,16 @@ impl Mcp {
         Ok(parse_run_settled_ms(&page, run_id))
     }
 
-    /// The questions and approvals the thread's newest activity shows still waiting.
     pub fn waiting_requests(&self, thread_id: &str) -> Result<Vec<WaitingRequest>, McpError> {
         let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 1, "runLimit": 1}))?;
         Ok(parse_waiting_requests(&page))
     }
 
-    /// The cards a person must answer that the thread's newest activity shows still waiting.
     pub fn waiting_cards(&self, thread_id: &str) -> Result<Vec<Card>, McpError> {
         let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 10, "maxCharsPerItem": 200, "runLimit": 1}))?;
         Ok(parse_waiting_cards(&page))
     }
 
-    /// The thread's pull requests with T3's last known state, open ones first.
     pub fn pull_requests(&self, thread_id: &str) -> Result<Vec<PullRequest>, McpError> {
         let list = self.call_tool("list_thread_pull_requests", json!({"threadId": thread_id}))?;
         Ok(parse_pull_requests(&list))
@@ -412,11 +394,6 @@ fn driver_from_page(page: &Value) -> Option<Driver> {
     parse_driver(first.get("text")?.as_str()?)
 }
 
-/// A brief names its bot on a `driver:` line among its first 8 lines. The canonical form is
-/// `driver: <bot name>/<conversation id>`. Bots also write prose such as
-/// `driver: <name> (<bot id>) conversation <conversation id>`, so the bot id and the conversation
-/// are read from that too. The line is thread text: it only picks a bot from the config, and a
-/// conversation that is not a plain id is dropped.
 pub fn parse_driver(text: &str) -> Option<Driver> {
     text.lines().take(8).find_map(|line| {
         let (key, value) = line.split_once(':')?;
@@ -476,13 +453,17 @@ fn is_uuid(word: &str) -> bool {
         })
 }
 
-/// 1 to 64 of `[A-Za-z0-9_-]`, starting with a letter or digit, so it can never read as a flag.
+const OPENMAUSBOT_TASK_KEYWORDS: [&str; 2] = ["new", "current"];
+
 fn valid_conversation_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !OPENMAUSBOT_TASK_KEYWORDS
+            .iter()
+            .any(|word| id.eq_ignore_ascii_case(word))
 }
 
 fn parse_live_threads(page: &Value) -> Vec<LiveThread> {
@@ -539,7 +520,7 @@ pub fn parse_run_settled_ms(page: &Value, run_id: &str) -> Option<i64> {
 }
 
 /// An activity item's id is `turn-item:runtime-request:` and the event's `requestId`, percent-encoded
-/// once more. Anything else is passed on as it is.
+/// once more.
 fn request_id_of(item_id: &str) -> String {
     let Some(encoded) = item_id.strip_prefix("turn-item:runtime-request:") else {
         return item_id
@@ -627,9 +608,8 @@ fn item_is(item: &Value, kind: &str) -> bool {
     item.get("type").and_then(Value::as_str) == Some(kind)
 }
 
-/// Items come newest first.
-/// The matching item with the highest `position`. T3 lists a page oldest first, so the
-/// first match is the oldest one; items without a position keep their listed order.
+/// T3 lists a page oldest first, so the first match is the oldest one; items without a position
+/// keep their listed order.
 fn newest_item(page: &Value, wanted: impl Fn(&Value) -> bool) -> Option<&Value> {
     page.get("items")?
         .as_array()?
@@ -643,9 +623,8 @@ fn newest_item(page: &Value, wanted: impl Fn(&Value) -> bool) -> Option<&Value> 
         })
 }
 
-/// The highest position a page shows, when its `nextPosition` is past it. A newest-messages
-/// read can leave out the newest item (2026-12-08: a run's final report at 581 missing from a
-/// page that ended at 571); reading after the last shown position returns it.
+/// A newest-messages read can leave out the newest item (2026-12-08: a run's final report at 581
+/// missing from a page that ended at 571); reading after the last shown position returns it.
 fn hidden_newer(page: &Value) -> Option<i64> {
     let shown = page
         .get("items")?
@@ -657,7 +636,6 @@ fn hidden_newer(page: &Value) -> Option<i64> {
     (next > shown).then_some(shown)
 }
 
-/// Adds a follow-up page's items to `page`, skipping positions it already holds.
 fn merge_items(page: &mut Value, more: &Value) {
     let Some(extra) = more.get("items").and_then(Value::as_array) else {
         return;
@@ -673,7 +651,6 @@ fn merge_items(page: &mut Value, more: &Value) {
     }
 }
 
-/// The item's text, `…`-ended when T3 cut it.
 fn item_text(item: &Value) -> Option<String> {
     let text = item.get("text")?.as_str()?.trim();
     if text.is_empty() {
@@ -687,7 +664,6 @@ fn item_text(item: &Value) -> Option<String> {
     })
 }
 
-/// The newest assistant message of the stopped run; T3 may have added a message since.
 fn last_message(page: &Value, run_id: &str) -> Option<String> {
     newest_item(page, |item| {
         item_is(item, "assistant_message")
@@ -696,8 +672,6 @@ fn last_message(page: &Value, run_id: &str) -> Option<String> {
     .and_then(item_text)
 }
 
-/// A `user_input_request` item's text is the JSON of its questions; each becomes
-/// `<question> [<option> | <option>]`. Anything else is passed on as it is.
 fn questions_text(text: &str) -> String {
     let Ok(Value::Array(questions)) = serde_json::from_str::<Value>(text) else {
         return text.to_owned();
@@ -904,7 +878,7 @@ mod tests {
         assert_eq!(parse_driver("driver: a/b/c"), Some(driver("a", None)));
         let too_long = format!("driver: bot-b/{}", "a".repeat(65));
         assert_eq!(parse_driver(&too_long), Some(driver("bot-b", None)));
-        for bad in ["-rf", "a b", "a;b", "", "_x"] {
+        for bad in ["-rf", "a b", "a;b", "", "_x", "current", "new"] {
             assert_eq!(
                 parse_driver(&format!("driver: bot-b/{bad}")),
                 Some(driver("bot-b", None)),
@@ -914,8 +888,8 @@ mod tests {
         assert_eq!(parse_driver("driver: /3f2a"), None);
     }
 
-    const BOT: &str = "30031b38-8a9d-49ef-81f1-a4d408f16bae";
-    const CONV: &str = "5cc25029-d279-41f0-83c7-743ceb5dbda4";
+    const BOT: &str = "00000000-0000-4000-8000-00000000000b";
+    const CONV: &str = "00000000-0000-4000-8000-00000000000c";
 
     fn full(name: &str, id: Option<&str>, conversation: Option<&str>) -> Option<Driver> {
         Some(Driver {

@@ -1,2 +1,2 @@
-# git autocrlf=true converts LF to CRLF on Windows, causing issues with oxfmt
+# git autocrlf=true converts LF to CRLF on Windows, which cargo fmt --check rejects.
 * text=auto eol=lf

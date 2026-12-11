@@ -1,9 +1,3 @@
-//! t3-wake: tell the bot that drives a T3 thread when the thread stops.
-//!
-//! It polls T3's MCP Events feed with a read-only token, decides in plain code whether a bot must
-//! hear about each event, and sends one message with `openmausbot send`. It runs no model, never
-//! sends to a thread, and never nudges: a stop is reported once (the send id makes a repeat a no-op).
-
 mod cli;
 mod clock;
 mod decide;
@@ -26,18 +20,14 @@ use mcp::{ListedThread, Mcp, McpError};
 use openmausbot::Task;
 use store::{FOLLOWUP_MS, Queued, State, WakeRecord, days_to_log, summarize};
 
-// Questions first: a settled run's facts can take seconds to read, and a question must not wait.
 const STREAMS: [&str; 3] = [
     "thread.needs_input",
     "thread.run_settled",
     "thread.input_resolved",
 ];
-/// A send that keeps failing is given up after this many ticks, so one bad event cannot block the feed.
 const MAX_ATTEMPTS: u32 = 5;
 const HOUR_MS: i64 = 3_600_000;
-/// Failed sends to a bot before its wake goes to the default bot instead.
 const FALLBACK_AFTER: u32 = 2;
-/// A reconcile pass looks back at most this far, and starts this much before the gap.
 const RECONCILE_MAX_MS: i64 = 24 * HOUR_MS;
 const RECONCILE_MARGIN_MS: i64 = 120_000;
 
@@ -60,6 +50,14 @@ impl Config {
         let dir = |var: &str, default: PathBuf| env::var_os(var).map_or(default, PathBuf::from);
         let state_dir = dir("T3_WAKE_STATE_DIR", home.join(".local/state/t3-wake"));
         let args: Vec<String> = env::args().skip(1).collect();
+        if let Some(unknown) = args
+            .iter()
+            .find(|a| !["--dry-run", "--once"].contains(&a.as_str()))
+        {
+            return Err(format!(
+                "unknown argument {unknown}; t3-wake takes --dry-run and --once"
+            ));
+        }
         Ok(Self {
             config_dir: dir("T3_WAKE_CONFIG_DIR", home.join(".config/t3-wake")),
             state_path: state_dir.join("state.json"),
@@ -130,7 +128,7 @@ fn run() -> Result<(), String> {
                 Ok((ms, done)) => {
                     clean &= done;
                     next_poll_ms = next_poll_ms.min(ms);
-                    flush_outbox(&config, &mcp, &routes, &mut state);
+                    flush_outbox(&config, &mcp, &routes, &mut state, openmausbot::send);
                 }
                 Err(McpError::Unauthorized) => {
                     log!("T3 rejected the token (401)");
@@ -162,14 +160,16 @@ fn run() -> Result<(), String> {
             Err(why) => log!("card scan failed: {why}"),
         }
         flush_held(&config, &mcp, &mut state);
-        flush_outbox(&config, &mcp, &routes, &mut state);
+        flush_outbox(&config, &mcp, &routes, &mut state, openmausbot::send);
         follow_up(&mcp, &mut state);
         report_days(&mut state);
-        let now = now_ms();
-        if let Err(why) = state.save(&config.state_path, now) {
-            log!("cannot save state: {why}");
+        if !config.dry_run {
+            let now = now_ms();
+            if let Err(why) = state.save(&config.state_path, now) {
+                log!("cannot save state: {why}");
+            }
+            let _ = store::write_atomic(&config.heartbeat_path, now.to_string().as_bytes());
         }
-        let _ = store::write_atomic(&config.heartbeat_path, now.to_string().as_bytes());
         if config.once {
             return Ok(());
         }
@@ -182,7 +182,6 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// A live thread's item count at the last tick, and whether its activity was read at that count.
 struct Quiet {
     item_count: u64,
     read: bool,
@@ -250,8 +249,6 @@ fn scan_cards(
     Ok(())
 }
 
-/// After a gap in T3's feed (failed polls, or `truncated`), decides again every stop and question
-/// since the gap began. Once it has seen them all the gap is closed.
 fn reconcile_gap(
     mcp: &Mcp,
     routes: &Routes,
@@ -275,9 +272,6 @@ fn reconcile_gap(
     Ok(())
 }
 
-/// The decisions the feed would have produced, built from what T3 shows now: the latest run of
-/// each thread that settled since `since_ms`, and each question still waiting. Stops already sent
-/// or queued are skipped. `Ok(false)` means something could not be read, so the gap stays open.
 fn reconcile(
     mcp: &Mcp,
     routes: &Routes,
@@ -309,7 +303,6 @@ fn reconcile(
             }
         };
         attempts.remove(&key);
-        // A wake sent for the thread since it settled already told a bot where it stands.
         if state
             .wakes
             .iter()
@@ -379,8 +372,6 @@ fn reconciled(thread: &ListedThread, id: String, kind: EventKind, occurred_at_ms
     }
 }
 
-/// Polls one stream until it is empty. The cursor only moves after every event in a batch is done.
-/// The flag is `false` when a batch must be polled again.
 fn drain(
     mcp: &Mcp,
     routes: &Routes,
@@ -416,7 +407,6 @@ fn drain(
     Ok((next_poll_ms, true))
 }
 
-/// What identifies one decision: a settled run of a thread, or else the event.
 fn decided_key(event: &Event) -> String {
     match &event.kind {
         EventKind::RunSettled { run_id, .. } => format!("{}|{run_id}", event.thread_id),
@@ -424,8 +414,6 @@ fn decided_key(event: &Event) -> String {
     }
 }
 
-/// Decides each event of one polled batch. `Ok(false)` means the batch must be polled again, and
-/// an event decided in an earlier pass over it, a skip included, is not decided or logged again.
 fn run_batch(
     events: &[Event],
     decided: &mut HashSet<String>,
@@ -450,7 +438,6 @@ fn run_batch(
     Ok(true)
 }
 
-/// `Ok(true)`: done with this event. `Ok(false)`: try the whole batch again next tick.
 fn handle(
     mcp: &Mcp,
     routes: &Routes,
@@ -574,8 +561,6 @@ fn handle(
     Ok(true)
 }
 
-/// Reads what the wake says beyond the snapshot. A fact that cannot be read is left out and
-/// logged; it never holds a wake back.
 fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
     let thread = &event.thread_id;
     let missing = |what: &str, why: &dyn std::fmt::Display| {
@@ -617,9 +602,13 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
     }
 }
 
-/// Sends each conversation's due wakes as one message. A send that fails is retried next tick,
-/// and given up after `MAX_ATTEMPTS`.
-fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
+fn flush_outbox(
+    config: &Config,
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+) {
     for mut batch in state.take_due(now_ms()) {
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
             let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
@@ -646,7 +635,6 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
             );
             continue;
         }
-        // Saved before the send, so a crash after it resends this message under the same id.
         for queued in &mut batch {
             queued.sent_as = Some(send_id.clone());
         }
@@ -662,9 +650,8 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
             &first.bot,
             &first.thread_id,
             first.conversation.as_deref(),
-            &send_id,
-            &text,
             || new_title(mcp, &first.thread_id),
+            |task| send(&first.bot, task, &send_id, &text),
         );
         match sent {
             Ok((conversation, to)) => {
@@ -725,11 +712,8 @@ fn flush_outbox(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) 
     }
 }
 
-/// A held stop is given up on after this long, so one that cannot be sent never lingers.
 const HELD_GIVE_UP_MS: i64 = 4 * HOUR_MS;
 
-/// Sends each stop the hourly cap held back, once its thread has room in the hour window and the
-/// stop still stands. A stop that cannot be checked or sent stays held and is tried next tick.
 fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
     if config.dry_run {
         return;
@@ -788,7 +772,6 @@ fn wants_snapshot(outcome: &Outcome) -> bool {
     matches!(outcome, Outcome::Completed | Outcome::Failed)
 }
 
-/// `true` once the work is given up on (the caller moves on), `false` to retry next tick.
 fn give_up_or_retry(
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
@@ -856,8 +839,6 @@ fn log_decision(event: &Event, decision: &Decision) {
     );
 }
 
-/// Where one message goes: the driver's own conversation, the one t3-wake made for this bot and
-/// thread, or (`conversation` empty) a new one.
 struct Target {
     to: &'static str,
     conversation: Option<String>,
@@ -891,24 +872,18 @@ impl Target {
     }
 }
 
-/// Sends one message and returns the conversation it landed in and which target was used. A
-/// conversation t3-wake made is remembered; the driver's own is never stored.
 fn deliver(
     state: &mut State,
     bot: &str,
     thread_id: &str,
     driver_conversation: Option<&str>,
-    send_id: &str,
-    text: &str,
     title: impl FnOnce() -> String,
+    send: impl FnOnce(Task) -> Result<String, String>,
 ) -> Result<(String, &'static str), String> {
     let target = Target::pick(state, bot, thread_id, driver_conversation);
     let sent = match &target.conversation {
-        Some(id) => openmausbot::send(bot, Task::Existing(id), send_id, text),
-        None => {
-            let title = title();
-            openmausbot::send(bot, Task::New { title: &title }, send_id, text)
-        }
+        Some(id) => send(Task::Existing(id)),
+        None => send(Task::New { title: &title() }),
     };
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
     if target.to != "driver" {
@@ -917,7 +892,6 @@ fn deliver(
     Ok((conversation, target.to))
 }
 
-/// `T3: ` and the first line of the thread's title, or its id when T3 gives no title.
 fn new_title(mcp: &Mcp, thread_id: &str) -> String {
     let title = match mcp.thread_state(thread_id) {
         Ok(thread) => thread.title,
@@ -932,7 +906,6 @@ fn new_title(mcp: &Mcp, thread_id: &str) -> String {
     }
 }
 
-/// Once a day at most, tell the approval bot that the token no longer works.
 fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     let today = day_of(now_ms());
     let Some(bot) = routes.approval.as_ref().or(routes.default.as_ref()) else {
@@ -943,16 +916,20 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     }
     let id = decide::send_id(WakeKind::Approval, "t3-wake-auth", &today);
     let text = "[t3-wake] T3 rejected the t3-wake token (401). No wakes until it is reissued: t3 auth session issue --scope orchestration:read --subject mcp-client, then replace ~/.config/t3-wake/token.";
-    let sent = deliver(state, bot, "t3-wake", None, &id, text, || {
-        "T3: t3-wake alerts".to_owned()
-    });
+    let sent = deliver(
+        state,
+        bot,
+        "t3-wake",
+        None,
+        || "T3: t3-wake alerts".to_owned(),
+        |task| openmausbot::send(bot, task, &id, text),
+    );
     match sent {
         Ok(_) => state.last_auth_alert_day = Some(today),
         Err(why) => log!("auth alert not sent: {why}"),
     }
 }
 
-/// For each wake whose follow-up window has closed, ask T3 once whether the thread moved on.
 fn follow_up(mcp: &Mcp, state: &mut State) {
     let now = now_ms();
     for record in state
@@ -1003,23 +980,23 @@ mod tests {
 
     const RUN: &str = "run:thread:t-1:ordinal:3";
 
-    /// A stand-in for T3's MCP endpoint on an ephemeral port: `up` false answers 503 to
-    /// everything, `truncated` makes every poll say T3 dropped events. Thread `t-1` finished a
-    /// run a minute ago and `t-2` waits on a question.
     struct FakeT3 {
         url: String,
         up: Arc<AtomicBool>,
         truncated: Arc<AtomicBool>,
+        just_settled: Arc<AtomicBool>,
     }
 
     fn fake_t3() -> FakeT3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let (up, truncated) = (
+        let (up, truncated, just_settled) = (
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
-        let (is_up, is_truncated) = (up.clone(), truncated.clone());
+        let (is_up, is_truncated, is_just_settled) =
+            (up.clone(), truncated.clone(), just_settled.clone());
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut request = Vec::new();
@@ -1044,7 +1021,11 @@ mod tests {
                 };
                 let (status, reply) = if is_up.load(Ordering::SeqCst) {
                     let request: Value = serde_json::from_str(&body).unwrap_or_default();
-                    let result = answer(&request, is_truncated.load(Ordering::SeqCst));
+                    let result = answer(
+                        &request,
+                        is_truncated.load(Ordering::SeqCst),
+                        is_just_settled.load(Ordering::SeqCst),
+                    );
                     (
                         "200 OK",
                         json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
@@ -1059,17 +1040,24 @@ mod tests {
                 );
             }
         });
-        FakeT3 { url, up, truncated }
+        FakeT3 {
+            url,
+            up,
+            truncated,
+            just_settled,
+        }
     }
 
-    fn answer(request: &Value, truncated: bool) -> Value {
+    fn answer(request: &Value, truncated: bool, just_settled: bool) -> Value {
         let tool_text =
             |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}]});
-        let minute_ago = format_iso(now_ms() - 60_000);
+        let settled_at = format_iso(now_ms() - if just_settled { 0 } else { 60_000 });
         let params = &request["params"];
         match request["method"].as_str().unwrap_or_default() {
             "events/poll" => {
-                json!({"cursor": "c2", "events": [], "truncated": truncated, "hasMore": false, "nextPollMs": 30000})
+                let stop = json!({"eventId": "e-1", "name": "thread.run_settled", "data": {"threadId": "t-1", "projectId": "p-1", "runId": RUN, "outcome": "completed", "occurredAt": settled_at}});
+                let events = if just_settled { vec![stop] } else { vec![] };
+                json!({"cursor": "c2", "events": events, "truncated": truncated, "hasMore": false, "nextPollMs": 30000})
             }
             _ => match params["name"].as_str().unwrap_or_default() {
                 "t3_thread_list" => {
@@ -1080,19 +1068,21 @@ mod tests {
                         ("t-1", "completed")
                     };
                     tool_text(
-                        json!({"threads": [{"threadId": id, "projectId": "p-1", "status": status, "latestRunId": RUN, "updatedAt": minute_ago, "relationshipToParent": null, "itemCount": 5}]}),
+                        json!({"threads": [{"threadId": id, "projectId": "p-1", "status": status, "latestRunId": RUN, "updatedAt": settled_at, "relationshipToParent": null, "itemCount": 5}]}),
                     )
                 }
-                "list_thread_pull_requests" => tool_text(json!({"pullRequests": []})),
+                "list_thread_pull_requests" => {
+                    json!({"content": [{"type": "text", "text": "unavailable"}], "isError": true})
+                }
                 _ => {
                     let activity = params["arguments"]["view"] == "activity";
                     let item = if activity {
-                        json!({"type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": minute_ago})
+                        json!({"type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
                     } else {
                         json!({"type": "assistant_message", "runId": RUN, "text": "Two questions for the owner."})
                     };
                     tool_text(
-                        json!({"thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": minute_ago}], "items": [item]}),
+                        json!({"thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": settled_at}], "items": [item]}),
                     )
                 }
             },
@@ -1264,5 +1254,79 @@ mod tests {
         assert!(pass(false, &mut decided));
         assert_eq!(handled, ["e2", "e3"]);
         assert!(decided.is_empty());
+    }
+
+    #[test]
+    fn a_stop_not_yet_decided_keeps_the_cursor_and_the_gap_where_they_are() {
+        let t3 = fake_t3();
+        t3.just_settled.store(true, Ordering::SeqCst);
+        let mcp = Mcp::new(t3.url.clone(), "token".into());
+        let mut state = State {
+            synced_ms: Some(now_ms() - 600_000),
+            ..State::default()
+        };
+        state
+            .cursors
+            .insert("thread.run_settled".into(), "c1".into());
+        assert!(!poll_run_settled(&mcp, &mut state).unwrap().1);
+        assert_eq!(state.cursors["thread.run_settled"], "c1");
+        state.mark_gap(now_ms());
+        reconcile_now(&mcp, &mut state);
+        assert!(
+            state.gap_from_ms.is_some(),
+            "a stop still settling keeps the gap open"
+        );
+    }
+
+    #[test]
+    fn an_event_that_keeps_failing_is_given_up_so_the_feed_moves_on() {
+        let (mut state, mut attempts) = (State::default(), HashMap::new());
+        let mut fail = || give_up_or_retry(&mut state, &mut attempts, "e-1", "t-1", "unreadable");
+        assert!((0..10).any(|_| fail()));
+    }
+
+    #[test]
+    fn a_message_is_on_disk_before_it_is_sent_and_a_drivers_conversation_is_never_stored() {
+        let dir = env::temp_dir().join(format!("t3-wake-flush-{}", std::process::id()));
+        let config = Config {
+            config_dir: dir.clone(),
+            state_path: dir.join("state.json"),
+            heartbeat_path: dir.join("heartbeat"),
+            url: String::new(),
+            dry_run: false,
+            once: true,
+        };
+        let mut state = State::default();
+        state.queue(Queued {
+            wake: Wake {
+                bot: "bot-b".into(),
+                via: Some(Via::Driver),
+                kind: WakeKind::Question,
+                thread_id: "t-1".into(),
+                run_id: None,
+                request_id: Some("r-1".into()),
+                send_id: "sid-1".into(),
+                text: "[t3-wake] question".into(),
+                conversation: Some("conv-d".into()),
+            },
+            event_ms: 0,
+            notice: false,
+            attempts: 0,
+            sent_as: None,
+        });
+        let mcp = Mcp::new(String::new(), String::new());
+        flush_outbox(&config, &mcp, &routes(), &mut state, |_, _, send_id, _| {
+            let saved = State::load(&config.state_path).unwrap();
+            let ids: Vec<_> = saved.outbox.iter().map(|q| q.sent_as.as_deref()).collect();
+            assert_eq!(
+                ids,
+                [Some(send_id)],
+                "a crash after the send must resend this id"
+            );
+            Ok("conv-d".into())
+        });
+        assert_eq!(state.wakes.len(), 1);
+        assert!(state.conversations.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

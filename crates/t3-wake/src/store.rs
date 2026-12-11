@@ -1,6 +1,3 @@
-//! What t3-wake remembers between ticks, and the daily measure computed from it.
-//! One JSON file, written to a temporary path and renamed into place.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
@@ -11,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{day_end_ms, day_of};
 use crate::decide::{Cap, Wake, WakeKind, cap};
 
-/// A wake counts as "followed by an action" if the thread moved on within this window.
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
 
@@ -21,50 +17,35 @@ pub struct WakeRecord {
     pub thread_id: String,
     pub kind: String,
     pub bot: String,
-    /// Ordinal of the run that stopped, for run wakes.
     pub run_ordinal: Option<u64>,
     pub request_id: Option<String>,
     pub event_ms: i64,
     pub sent_ms: i64,
-    /// A cap notice: counts toward the hourly cap, not toward the daily measure.
     pub notice: bool,
-    /// `None` until the follow-up check has run.
     pub acted: Option<bool>,
 }
 
-/// The latest stop of a thread that the hourly cap held back. It is sent once the thread's hour
-/// window has room, unless a newer stop was sent first or the stop no longer stands.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeldWake {
     pub wake: Wake,
     pub event_ms: i64,
 }
 
-/// How long the first stop for a conversation waits, counted from the stop itself, for others to
-/// join it in one message. A question or an approval never waits: it goes out at once and takes
-/// whatever is waiting for its conversation along.
 pub const BUNDLE_MS: i64 = 60_000;
-/// At most this many wakes go into one message; the rest go in the next one.
 pub const BUNDLE_MAX: usize = 10;
 
-/// A decided wake waiting to go out, alone or with others for the same conversation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Queued {
     pub wake: Wake,
     pub event_ms: i64,
-    /// A cap notice standing in for the stop.
     pub notice: bool,
-    /// Failed sends so far.
     #[serde(default)]
     pub attempts: u32,
-    /// The message id it was first tried under. A retry resends exactly that message, so the
-    /// receiver's send-id check can drop a copy that already arrived.
     #[serde(default)]
     pub sent_as: Option<String>,
 }
 
 impl Queued {
-    /// The conversation it goes to: the driver's, else the one t3-wake keeps for the bot and thread.
     pub fn destination(&self) -> (&str, String) {
         let conversation = match &self.wake.conversation {
             Some(id) => format!("conversation:{id}"),
@@ -78,7 +59,6 @@ impl Queued {
     }
 }
 
-/// The small conversation t3-wake made for one thread of one bot, reused for every later wake.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
     pub bot: String,
@@ -107,10 +87,8 @@ pub struct State {
     pub held: Vec<HeldWake>,
     #[serde(default)]
     pub outbox: Vec<Queued>,
-    /// Start of the last tick that polled every stream and lost nothing.
     #[serde(default)]
     pub synced_ms: Option<i64>,
-    /// Set when T3's feed may have dropped events, to the last clean tick. Cleared by a full reconcile.
     #[serde(default)]
     pub gap_from_ms: Option<i64>,
 }
@@ -135,7 +113,6 @@ impl State {
         )
     }
 
-    /// Notes that events may be missing, keeping the earliest start of the gap.
     pub fn mark_gap(&mut self, now_ms: i64) {
         self.gap_from_ms
             .get_or_insert(self.synced_ms.unwrap_or(now_ms));
@@ -145,7 +122,6 @@ impl State {
         self.counts.entry(day_of(now_ms)).or_default()
     }
 
-    /// Messages sent for the thread since `since_ms`, plus those still waiting in the outbox.
     pub fn wakes_for_thread_since(&self, thread_id: &str, since_ms: i64) -> usize {
         let sent = self
             .wakes
@@ -163,8 +139,6 @@ impl State {
         self.outbox.push(queued);
     }
 
-    /// Removes and returns the wakes that go out now, one batch per conversation, oldest first. A
-    /// conversation is due once its oldest stop is `BUNDLE_MS` old or it has a question or approval.
     pub fn take_due(&mut self, now_ms: i64) -> Vec<Vec<Queued>> {
         let mut batches: Vec<Vec<Queued>> = Vec::new();
         for queued in std::mem::take(&mut self.outbox) {
@@ -191,7 +165,6 @@ impl State {
         due
     }
 
-    /// Milliseconds until the next batch is due, if anything is waiting.
     pub fn next_due_in(&self, now_ms: i64) -> Option<i64> {
         self.outbox
             .iter()
@@ -205,20 +178,16 @@ impl State {
             .min()
     }
 
-    /// Records a sent message. A newer send for the thread replaces whatever the cap was holding.
     pub fn add_wake(&mut self, record: WakeRecord) {
         self.held.retain(|h| h.wake.thread_id != record.thread_id);
         self.wakes.push(record);
     }
 
-    /// Keeps one held stop per thread; the newest wins.
     pub fn hold(&mut self, wake: Wake, event_ms: i64) {
         self.held.retain(|h| h.wake.thread_id != wake.thread_id);
         self.held.push(HeldWake { wake, event_ms });
     }
 
-    /// Removes and returns the held stops whose thread has room in the hour window that starts at
-    /// `since_ms`. A stop that was already sent is dropped.
     pub fn take_due_held(&mut self, since_ms: i64) -> Vec<HeldWake> {
         let (due, waiting): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.held).into_iter().partition(|h| {
@@ -256,7 +225,6 @@ impl State {
         }
     }
 
-    /// Sent, or waiting in the outbox to be sent.
     pub fn already_sent(&self, send_id: &str) -> bool {
         self.wakes.iter().any(|w| w.send_id == send_id)
             || self.outbox.iter().any(|q| q.wake.send_id == send_id)
@@ -331,7 +299,6 @@ fn median(sorted: &[i64]) -> Option<i64> {
     }
 }
 
-/// The days that are over and have waited out the follow-up window, and are not yet logged.
 pub fn days_to_log(last_logged: &str, now_ms: i64) -> Vec<String> {
     let mut days = Vec::new();
     let mut day = last_logged.to_owned();
@@ -435,6 +402,14 @@ mod tests {
         assert_eq!(loaded.cursors["thread.run_settled"], "abc.1");
         assert_eq!(loaded.wakes.len(), 1);
         assert!(!path.with_extension("tmp").exists());
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        state.cursors.clear();
+        assert!(state.save(&path, 0).is_err());
+        let kept = State::load(&path).unwrap();
+        assert_eq!(
+            kept.cursors["thread.run_settled"], "abc.1",
+            "a failed write leaves the old file whole"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -493,7 +468,6 @@ mod tests {
         assert_eq!(state.held.len(), 1, "newest stop per thread wins");
         assert!(state.take_due_held(0).is_empty(), "7 sends in the window");
         assert_eq!(state.held.len(), 1, "still held");
-        // Two sends age out of the window: 5 left, so there is room again.
         let due = state.take_due_held(2_500);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].wake.send_id, "send-t1-9");
@@ -602,6 +576,16 @@ mod tests {
         let mut state = State::default();
         state.queue(queued("t1", Some("conv-1"), Parked, 1_000));
         assert_eq!(state.wakes_for_thread_since("t1", 0), 1);
+        state.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            notice: true,
+            ..WakeRecord::default()
+        });
+        assert_eq!(
+            state.wakes_for_thread_since("t1", 0),
+            2,
+            "a sent notice counts too"
+        );
         assert!(state.already_sent("send-t1-1000"));
         let dir = std::env::temp_dir().join(format!("t3-wake-outbox-{}", std::process::id()));
         let path = dir.join("state.json");
