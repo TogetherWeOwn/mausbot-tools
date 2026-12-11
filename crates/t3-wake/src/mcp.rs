@@ -883,8 +883,8 @@ mod tests {
         assert_eq!(parse_driver("driver: /3f2a"), None);
     }
 
-    const BOT: &str = "30031b38-8a9d-49ef-81f1-a4d408f16bae";
-    const CONV: &str = "5cc25029-d279-41f0-83c7-743ceb5dbda4";
+    const BOT: &str = "00000000-0000-4000-8000-00000000000b";
+    const CONV: &str = "00000000-0000-4000-8000-00000000000c";
 
     fn full(name: &str, id: Option<&str>, conversation: Option<&str>) -> Option<Driver> {
         Some(Driver {
