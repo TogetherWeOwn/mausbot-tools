@@ -234,7 +234,7 @@ impl Mcp {
         Ok(threads)
     }
 
-    /// Top-level threads in any of `statuses`, newest update first, down to `updated_since_ms`.
+    /// Non-subagent threads in any of `statuses`, newest update first, down to `updated_since_ms`.
     pub fn list_threads(
         &self,
         statuses: &[&str],
