@@ -9,11 +9,12 @@ if [ -z "$changed" ]; then
   echo "check-changed: nothing changed against $base"
   exit 0
 fi
-make policy
-if ! printf '%s\n' "$changed" | grep -qvE '\.(md|mdx|txt)$|^docs/|^LICENSE'; then
+if ! grep -qvE '\.(md|mdx|txt)$|^docs/|^LICENSE' <<<"$changed"; then
+  CHECK_CHANGED_DOCS_ONLY=1 make policy
   echo "check-changed: docs only, Rust checks skipped"
   exit 0
 fi
 
+make policy
 make fmt-check lint typecheck
 make test

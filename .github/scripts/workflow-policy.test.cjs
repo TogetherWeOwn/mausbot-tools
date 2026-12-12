@@ -156,9 +156,14 @@ const scriptPaths = existsSync(join(root, ".git"))
     }).split("\0")
   : readdirSync(join(root, "scripts")).map((name) => `scripts/${name}`);
 
-const scripts = scriptPaths
-  .filter((file) => file && lstatSync(join(root, file), { throwIfNoEntry: false }))
-  .map((file) => ({ file, text: readFileSync(join(root, file), "utf8") }));
+const scripts = scriptPaths.filter(Boolean).flatMap((file) => {
+  const path = join(root, file);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return [];
+  const text = readFileSync(path, "utf8");
+  if (/\.(md|mdx|txt)$/.test(file) && !(stat.mode & 0o111) && !text.startsWith("#!")) return [];
+  return [{ file, text }];
+});
 
 test("repository scripts start in strict Bash mode", () => {
   for (const { file, text } of scripts) {

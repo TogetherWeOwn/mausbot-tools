@@ -4,7 +4,9 @@ const { join, relative, sep } = require("node:path");
 const test = require("node:test");
 const { RELEASE_VERSION_FILES, setReleaseVersion } = require("./set-release-version.cjs");
 
-test("each tool has its own crate and a release version in its manifest and lockfile", () => {
+test("each tool has its own crate and a release version in its manifest and lockfile", (t) => {
+  if (process.env.CHECK_CHANGED_DOCS_ONLY === "1") return t.skip("docs-only change");
+
   const args = ["metadata", "--format-version=1", "--no-deps", "--locked", "--offline"];
   const cwd = join(__dirname, "..", "..");
   const { packages, workspace_root } = JSON.parse(execFileSync("cargo", args, { cwd }));
