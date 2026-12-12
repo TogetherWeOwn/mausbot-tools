@@ -510,6 +510,9 @@ fn handle(
         decision = decide(event, &snapshot, routes);
     }
     log_decision(event, &decision);
+    if decision == Decision::Skip(Skip::MergedNoQuestion) {
+        log!("{}", skip_audit(&event.thread_id, &snapshot.facts));
+    }
     let Decision::Wake(wake) = decision else {
         return Ok(true);
     };
@@ -576,7 +579,8 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
             }
             match mcp.pull_requests(thread) {
                 Ok(mut prs) => {
-                    if let Err(why) = github::refresh(&mut prs) {
+                    let limit = prs.len().min(decide::MAX_PULL_REQUESTS);
+                    if let Err(why) = github::refresh(&mut prs[..limit]) {
                         missing("checks", &why);
                     }
                     facts.pull_requests = prs;
@@ -609,7 +613,7 @@ fn flush_outbox(
     state: &mut State,
     send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
 ) {
-    for mut batch in state.take_due(now_ms()) {
+    for mut batch in state.take_due(now_ms(), routes) {
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
             let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
             match ids.as_slice() {
@@ -626,6 +630,7 @@ fn flush_outbox(
                 &first.bot,
                 &first.thread_id,
                 first.conversation.as_deref(),
+                routes.fresh_for(&first.bot),
             );
             log!(
                 "dry-run would send bot={} id={send_id} wakes={} {}",
@@ -647,6 +652,7 @@ fn flush_outbox(
             .retain(|q| q.sent_as.as_deref() != Some(send_id.as_str()));
         let sent = deliver(
             state,
+            routes.fresh_for(&first.bot),
             &first.bot,
             &first.thread_id,
             first.conversation.as_deref(),
@@ -826,6 +832,28 @@ fn event_label(event: &Event) -> String {
     }
 }
 
+fn skip_audit(thread_id: &str, facts: &Facts) -> String {
+    let prs: Vec<String> = facts
+        .pull_requests
+        .iter()
+        .map(|pr| format!("{}#{}:{:?}", pr.repository, pr.number, pr.state))
+        .collect();
+    let last = facts.last_message.as_deref().unwrap_or("");
+    let tail: String = last
+        .chars()
+        .rev()
+        .take(160)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!(
+        "skip-audit reason=merged_no_question thread={thread_id} prs={} last_tail={:?}",
+        prs.join(","),
+        tail.replace('\n', " ")
+    )
+}
+
 fn log_decision(event: &Event, decision: &Decision) {
     let verdict = match decision {
         Decision::Wake(wake) => format!("wake({})", wake.kind.as_str()),
@@ -845,7 +873,19 @@ struct Target {
 }
 
 impl Target {
-    fn pick(state: &State, bot: &str, thread_id: &str, driver_conversation: Option<&str>) -> Self {
+    fn pick(
+        state: &State,
+        bot: &str,
+        thread_id: &str,
+        driver_conversation: Option<&str>,
+        fresh: bool,
+    ) -> Self {
+        if fresh {
+            return Self {
+                to: "fresh",
+                conversation: None,
+            };
+        }
         if let Some(id) = driver_conversation {
             return Self {
                 to: "driver",
@@ -874,19 +914,20 @@ impl Target {
 
 fn deliver(
     state: &mut State,
+    fresh: bool,
     bot: &str,
     thread_id: &str,
     driver_conversation: Option<&str>,
     title: impl FnOnce() -> String,
     send: impl FnOnce(Task) -> Result<String, String>,
 ) -> Result<(String, &'static str), String> {
-    let target = Target::pick(state, bot, thread_id, driver_conversation);
+    let target = Target::pick(state, bot, thread_id, driver_conversation, fresh);
     let sent = match &target.conversation {
         Some(id) => send(Task::Existing(id)),
         None => send(Task::New { title: &title() }),
     };
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
-    if target.to != "driver" {
+    if target.to != "driver" && target.to != "fresh" {
         state.remember_conversation(bot, thread_id, &conversation, now_ms());
     }
     Ok((conversation, target.to))
@@ -918,6 +959,7 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
     let text = "[t3-wake] T3 rejected the t3-wake token (401). No wakes until it is reissued: t3 auth session issue --scope orchestration:read --subject mcp-client, then replace ~/.config/t3-wake/token.";
     let sent = deliver(
         state,
+        routes.fresh_for(bot),
         bot,
         "t3-wake",
         None,
@@ -978,6 +1020,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn a_fresh_bot_gets_a_new_conversation_even_when_one_is_saved() {
+        let mut state = State::default();
+        state.remember_conversation("bot-e", "t-1", "conv-saved", 0);
+        let normal = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), false);
+        assert_eq!(normal.conversation.as_deref(), Some("conv-driver"));
+        let saved = Target::pick(&state, "bot-e", "t-1", None, false);
+        assert_eq!(saved.conversation.as_deref(), Some("conv-saved"));
+        let fresh = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), true);
+        assert_eq!((fresh.to, fresh.conversation), ("fresh", None));
+    }
     const RUN: &str = "run:thread:t-1:ordinal:3";
 
     struct FakeT3 {

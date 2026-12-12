@@ -23,6 +23,8 @@ Every row that names a lead falls back to the default bot when the project has n
 
 More than 6 wakes for one thread in an hour become one notice. Later stops are held, only the latest per thread, and t3-wake sends it once the thread's hour window has room, unless a newer run has started or the question was answered by then. Held stops are kept in `state.json`, so a restart does not lose them.
 
+A parked completion skips the wake when the thread has at least one PR, all PRs are merged or closed, and the complete final message has no question or blocker. A `?` outside a URL, uppercase `NEEDS`, or `blocked` or `blocker` in any case keeps the wake. Missing, blank or truncated reports and failures still wake the bot. The skip log includes the PRs and the last 160 characters of the report.
+
 After a failed poll or a `truncated` poll, t3-wake lists the threads whose latest run settled since the last clean tick, plus the questions still waiting, and decides each as if the feed had delivered it. A stop already sent is skipped. The log line is `reconcile since=… queued=… complete=…`.
 
 A wake whose bot refuses it twice (`openmausbot send` exits non-zero; a timeout does not count) goes to the `default` bot instead, logged as `via=fallback`, under the same send id.
@@ -67,7 +69,9 @@ The conversation id is the OpenMausBot conversation the bot drives the thread fr
 
 ## Where a wake goes
 
-A wake never goes to `current`, so it never lands in whatever conversation the bot has open.
+List bot names or IDs in `fresh` to start a new conversation for each wake. Use the same values as the route destinations. Matching ignores case. These wakes go out separately and never reuse a driver or saved conversation.
+
+For other bots, a wake never goes to `current`, so it never lands in whatever conversation the bot has open.
 
 1. The conversation on the driver line, when the wake goes to the driver.
 2. Otherwise one small dedicated conversation per bot and thread, titled `T3: <thread title>`. t3-wake creates it on the first wake and reuses it for every later one. The auth alert uses its own, titled `T3: t3-wake alerts`.
