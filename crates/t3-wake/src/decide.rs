@@ -290,10 +290,11 @@ fn asks_question(text: &str) -> bool {
     if text.contains("NEEDS") || lower.contains("blocked") || lower.contains("blocker") {
         return true;
     }
-    text.split_whitespace().any(|word| {
-        let outside_url = word.split_once("://").map_or(word, |(prefix, _)| prefix);
-        outside_url.contains('?') || word.contains(")?") || word.contains(">?")
-    })
+    text.split(|c: char| c.is_whitespace() || r#""'`)>]}”’»"#.contains(c))
+        .any(|part| {
+            let prefix = part.split_once("://").map_or(part, |(prefix, _)| prefix);
+            prefix.contains('?') || part.ends_with('?')
+        })
 }
 
 fn merged_no_question(facts: &Facts) -> bool {
@@ -1082,6 +1083,18 @@ mod tests {
         for snapshot in [
             with_prs(&[PrState::Merged], "Merged. Should I start the follow-up?"),
             with_prs(&[PrState::Merged], "Merged. The remaining work is…"),
+            with_prs(
+                &[PrState::Merged],
+                r#"Should I use "https://example.invalid/path"?"#,
+            ),
+            with_prs(
+                &[PrState::Merged],
+                "Deploy to `https://example.invalid/path`?",
+            ),
+            with_prs(
+                &[PrState::Merged],
+                "Deploy to https://example.invalid/path?",
+            ),
             with_prs(&[PrState::Merged], "See [this](https://example.invalid)?"),
             with_prs(&[PrState::Merged], "NEEDS: owner decision on pricing"),
             with_prs(&[PrState::Merged], "Blocked on the Stripe key."),
