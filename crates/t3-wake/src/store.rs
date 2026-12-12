@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{day_end_ms, day_of};
-use crate::decide::{Cap, Wake, WakeKind, cap};
+use crate::decide::{Cap, Routes, Wake, WakeKind, cap};
 
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
@@ -139,11 +139,16 @@ impl State {
         self.outbox.push(queued);
     }
 
-    pub fn take_due(&mut self, now_ms: i64) -> Vec<Vec<Queued>> {
+    pub fn take_due(&mut self, now_ms: i64, routes: &Routes) -> Vec<Vec<Queued>> {
         let mut batches: Vec<Vec<Queued>> = Vec::new();
         for queued in std::mem::take(&mut self.outbox) {
             match batches.iter_mut().find(|batch| {
-                batch[0].destination() == queued.destination() && batch[0].sent_as == queued.sent_as
+                if queued.sent_as.is_some() {
+                    return batch[0].sent_as == queued.sent_as;
+                }
+                batch[0].sent_as.is_none()
+                    && !routes.fresh_for(&queued.wake.bot)
+                    && batch[0].destination() == queued.destination()
             }) {
                 Some(batch) => batch.push(queued),
                 None => batches.push(vec![queued]),
@@ -533,6 +538,19 @@ mod tests {
     }
 
     #[test]
+    fn fresh_wakes_on_one_thread_go_out_separately() {
+        let mut state = State::default();
+        let routes = Routes {
+            fresh: vec!["bot-a".into()],
+            ..Routes::default()
+        };
+        state.queue(queued("t1", None, WakeKind::Parked, 0));
+        state.queue(queued("t1", None, WakeKind::Failed, 1));
+        let due = state.take_due(BUNDLE_MS + 1, &routes);
+        assert_eq!(due.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    }
+
+    #[test]
     fn stops_for_one_conversation_within_a_minute_go_out_as_one_message() {
         use crate::decide::WakeKind::{Failed, Parked};
         let mut state = State::default();
@@ -540,11 +558,11 @@ mod tests {
         state.queue(queued("t2", Some("conv-1"), Failed, 20_000));
         state.queue(queued("t3", None, Parked, 10_000));
         assert!(
-            state.take_due(BUNDLE_MS - 1).is_empty(),
+            state.take_due(BUNDLE_MS - 1, &Routes::default()).is_empty(),
             "nothing is a minute old yet"
         );
         assert_eq!(state.next_due_in(30_000), Some(BUNDLE_MS - 30_000));
-        let due = state.take_due(BUNDLE_MS);
+        let due = state.take_due(BUNDLE_MS, &Routes::default());
         assert_eq!(due.len(), 1);
         let threads: Vec<&str> = due[0].iter().map(|q| q.wake.thread_id.as_str()).collect();
         assert_eq!(threads, ["t1", "t2"], "same conversation, oldest first");
@@ -553,7 +571,10 @@ mod tests {
             1,
             "another conversation keeps its own minute"
         );
-        assert_eq!(state.take_due(BUNDLE_MS + 10_000).len(), 1);
+        assert_eq!(
+            state.take_due(BUNDLE_MS + 10_000, &Routes::default()).len(),
+            1
+        );
         assert!(state.outbox.is_empty());
     }
 
@@ -564,7 +585,7 @@ mod tests {
         state.queue(queued("t1", Some("conv-1"), Parked, 1_000));
         state.queue(queued("t2", Some("conv-1"), Question, 2_000));
         assert_eq!(state.next_due_in(2_000), Some(0));
-        let due = state.take_due(2_000);
+        let due = state.take_due(2_000, &Routes::default());
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].len(), 2);
         assert!(state.outbox.is_empty());
@@ -601,9 +622,12 @@ mod tests {
         for n in 0..(BUNDLE_MAX as i64 + 2) {
             state.queue(queued(&format!("t{n}"), Some("conv-1"), Parked, n));
         }
-        let due = state.take_due(BUNDLE_MS + 100);
+        let due = state.take_due(BUNDLE_MS + 100, &Routes::default());
         assert_eq!(due[0].len(), BUNDLE_MAX);
-        assert_eq!(state.take_due(BUNDLE_MS + 100)[0].len(), 2);
+        assert_eq!(
+            state.take_due(BUNDLE_MS + 100, &Routes::default())[0].len(),
+            2
+        );
     }
 
     #[test]
@@ -612,13 +636,15 @@ mod tests {
         let mut state = State::default();
         state.queue(queued("t1", Some("conv-1"), Parked, 0));
         state.queue(queued("t2", Some("conv-1"), Parked, 1_000));
-        let mut tried = state.take_due(BUNDLE_MS + 1_000).remove(0);
+        let mut tried = state
+            .take_due(BUNDLE_MS + 1_000, &Routes::default())
+            .remove(0);
         for q in &mut tried {
             q.sent_as = Some("bundle-1".into());
         }
         state.outbox.extend(tried);
         state.queue(queued("t3", Some("conv-1"), Parked, 0));
-        let due = state.take_due(BUNDLE_MS + 2_000);
+        let due = state.take_due(BUNDLE_MS + 2_000, &Routes::default());
         let threads: Vec<Vec<&str>> = due
             .iter()
             .map(|b| b.iter().map(|q| q.wake.thread_id.as_str()).collect())

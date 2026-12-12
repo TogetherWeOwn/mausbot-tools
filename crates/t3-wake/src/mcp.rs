@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::clock::parse_iso_ms;
 use crate::decide::{
-    Driver, Event, EventKind, InputKind, LAST_MESSAGE_CHARS, MAX_PULL_REQUESTS, Outcome, PrState,
-    PullRequest, Snapshot,
+    Driver, Event, EventKind, InputKind, LAST_MESSAGE_CHARS, Outcome, PrState, PullRequest,
+    Snapshot,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -707,7 +707,7 @@ pub fn parse_pull_requests(list: &Value) -> Vec<PullRequest> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|pr| {
+        .map(|pr| {
             Some(PullRequest {
                 repository: pr.get("repository")?.as_str()?.to_owned(),
                 number: pr.get("number")?.as_u64()?,
@@ -721,9 +721,9 @@ pub fn parse_pull_requests(list: &Value) -> Vec<PullRequest> {
                 checks: None,
             })
         })
-        .collect();
+        .collect::<Option<_>>()
+        .unwrap_or_default();
     prs.sort_by_key(|pr| !matches!(pr.state, PrState::Open | PrState::Draft | PrState::Unknown));
-    prs.truncate(MAX_PULL_REQUESTS);
     prs
 }
 
@@ -1054,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_requests_list_open_ones_first_and_at_most_three() {
+    fn pull_requests_keep_all_states_with_open_ones_first() {
         let pr = |number: u64, state: &str| json!({"repository": "org/repo", "number": number, "state": state, "isDraft": false});
         let list = json!({"pullRequests": [pr(1, "merged"), pr(2, "closed"), pr(3, "open"), pr(4, "merged"), {"repository": "org/repo", "number": 5, "state": "open", "isDraft": true}]});
         let prs = parse_pull_requests(&list);
@@ -1064,7 +1064,9 @@ mod tests {
             [
                 (3, PrState::Open),
                 (5, PrState::Draft),
-                (1, PrState::Merged)
+                (1, PrState::Merged),
+                (2, PrState::Closed),
+                (4, PrState::Merged)
             ]
         );
     }
