@@ -17,11 +17,8 @@ request to enforce the policy, or to triage with clear moderation intent, author
 the specified repository or batch. It needs no special phrase, mode flag, or separate permission step.
 Preserve standing authorization and honor any limits on actions or targets.
 
-Assess every open PR, including drafts, against the same requirements. Draft status grants no
-exception or grace period and never converts a violation into a pending outcome. Record draft
-status as context. A change between draft and ready status does not remove a PR from the batch;
-reassess substantive changes to its evidence as usual. The explicitly designated bypass routing
-policy below remains separate.
+Assess every open PR, including drafts, without a grace period. Record draft status for context.
+Keep PRs in the batch when their status changes and reassess substantive changes to the evidence.
 
 - In enforcement mode, perform the applicable actions below, then verify their results. Do not stop at
   recommendations or ask for approval again on individual PRs within the authorized scope.
@@ -70,21 +67,19 @@ Read the guide's linked sections before applying these checks. Inspect enough so
 scope and behavioral claims; leave the full correctness, security, and performance audit to code review.
 
 - Under [fix a bug](../../../CONTRIBUTING.md#prior-approval), identify the actual failure and
-  intended behavior. A feature, or anything on the guide's not-interested list, warrants closure
-  unless a maintainer in the trusted exemption list asked for that PR. Inspect the request and the
-  direction and scope it covers. A link, label, or acknowledgment alone is not a request.
-  Under [vouched features](../../../CONTRIBUTING.md#vouched-features), a small, focused feature is
-  eligible when the author has a `github:<login>` entry in the trusted `VOUCHED.td`; `-github:`
-  lines denounce. This only lifts the bug-fix rule for plain features. The rest of the not-interested
-  list and every other rule still apply, and it grants no review bypass. The author can have 3 such
-  feature PRs open. Count the author's other open PRs that were last opened or reopened before this one (lower PR
-  number breaks a tie) and are features
-  under this exception; bug fixes and maintainer-requested PRs do not count. With 3 or more,
-  closure is warranted for this PR, and the remedy is to get one merged or closed first. Judge a
-  claimed bug fix by purpose, impact, and necessary changes, without numeric cutoffs. A setting that
+  intended behavior. For features and other changes the guide excludes, check whether a maintainer
+  on the trusted exemption list requested that PR. Verify the direction and scope of the request.
+  A link, label, or acknowledgment alone is not a request.
+  Judge a claimed bug fix by purpose, impact, and necessary changes, without numeric cutoffs. A setting that
   adds a workflow or changes a default is a feature.
   Check whether an alleged fix intentionally changes product behavior or overlooks an existing workflow.
   Preserve any useful documentation, onboarding, or discoverability problem when declining the solution.
+- Apply the [vouched feature exception and limit](../../../CONTRIBUTING.md#vouched-features)
+  only for a `github:<login>` entry in the trusted `VOUCHED.td`. A `-github:` entry denounces.
+  The exception waives only the bug-fix requirement and grants no review bypass.
+  Order open PRs by their last opening or reopening, then by ascending PR number. Count only the
+  author's earlier PRs under this exception. Exclude maintainer requests. A change the guide excludes
+  warrants closure unless a maintainer request or the exception covers it.
 - Under [one problem](../../../CONTRIBUTING.md#one-problem), trace how each material change contributes
   to the same underlying problem. Necessary changes across contracts, clients, tests, and docs can belong
   together. Duplicate issue reports do not create multiple problems. Identify independently useful fixes
@@ -95,8 +90,7 @@ scope and behavioral claims; leave the full correctness, security, and performan
   as the guide requires them. Do not demand unrelated evidence or repo-wide tests. An unavailable local
   platform does not defeat adequate contributor evidence. Do not infer fabrication or AI authorship
   from writing style, suspicion, or a check you cannot reproduce.
-- Under [models](../../../CONTRIBUTING.md#models), use only the model and harness the PR names,
-  usually in its closing attribution line.
+- Use only the model and harness the PR names, usually in its closing attribution line.
 
 Bans in the guide are a maintainer decision. Report suspected spam to maintainers; do not ban or
 threaten a ban.
