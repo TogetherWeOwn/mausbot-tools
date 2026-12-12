@@ -1,6 +1,6 @@
 # Mausbot Tools
 
-A Cargo workspace of small internal operations tools, one binary crate per tool under `crates/`. The first is `t3-wake`, a daemon that wakes a bot when a T3 Code thread stops. Domain terms are in the [glossary](docs/internals/00_glossary.md); the rest of the docs are indexed in [docs/README.md](docs/README.md).
+See the [glossary](docs/internals/00_glossary.md) for domain terms and the [docs index](docs/README.md) for guides and runbooks.
 
 ## A note from the maintainer
 
@@ -10,28 +10,14 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 These instructions are good defaults, not hard rules. The developer's preferences override anything here. If a rule fights the task in front of you, say so loudly and get a human sign-off before breaking it.
 
-## Rules a check enforces
-
-| Rule | Enforced by |
-| --- | --- |
-| No real bot, conversation or thread id (a UUID), no `/home/<user>/` path, and no `routes.json` or `token` in a tracked file | `.github/scripts/private-data.test.cjs` |
-| `rust-toolchain.toml` alone picks the Rust toolchain, for CI and releases too | `.github/scripts/workflow-policy.test.cjs` |
-| Actions pinned to a commit SHA, permissions declared, secrets only in steps | `.github/scripts/workflow-policy.test.cjs` |
-| `routes.example.json` sets every config field | `the_example_config_sets_every_field` in `crates/t3-wake/src/decide.rs` |
-| One wake per stop | `same_event_twice_gives_the_same_send_id`, `a_truncated_poll_is_reconciled_into_the_stop_and_question_it_dropped_once`, and the outbox tests in `store.rs` |
-| A retry keeps the original bundle even when the default bot takes over | `a_retry_keeps_the_original_bundle_even_after_fallback` in `store.rs` |
-| A merge can suppress a wake only after reading the complete final report | `a_truncated_report_beyond_the_first_page_still_wakes_after_merge` in `main.rs` |
-| No `unsafe`, no `unwrap()` outside tests | `unsafe_code = "forbid"` and clippy `unwrap_used` under `-D warnings` |
-| PR evidence is uploaded to GitHub, never committed | CI Lint, "Reject repository-owned PR assets" |
-
-CI runs all of them. `make check-changed` runs all but the last one locally. When a correction comes back a second time, add a check and a row here instead of a paragraph.
+When a correction comes back a second time, add a check.
 
 ## Judgment calls no check catches
 
 - **Deterministic.** A tool never calls a model, sends a prompt, or runs a heuristic that guesses. A decision that needs judgment belongs in the bot that gets woken.
 - **Nothing private in the repo.** Real config and the token live only in `~/.config/t3-wake/` on the machine that runs the tool. No token, route, hostname, or personal data goes in code, tests, fixtures, docs, or PR text; use placeholders. Say "the maintainer" and "the bot", never a person's name, handle, or email.
 - **No silent misses.** Woke, skipped, and failed each get a log line that names the route and never a secret.
-- **Hit every surface.** A change that works on the path you tested is often missing elsewhere. A config change updates the crate README too. A new crate joins `RELEASE_VERSION_FILES` in `.github/scripts/set-release-version.cjs`, and the glossary if it adds a term.
+- **Hit every surface.** A change that works on the path you tested is often missing elsewhere. A config change updates the crate README too. Add new domain terms to the glossary.
 
 ## Working on this machine
 
@@ -51,7 +37,7 @@ CI runs all of them. `make check-changed` runs all but the last one locally. Whe
 
 - Never make a PR unless the developer explicitly asks you to do so.
 - Conventional commit titles, plain language: `fix(t3-wake): wake a route once per stop`.
-- Body: the problem in a sentence or two, then how you fixed it. In Verification, list your proof (including ephemeral repro output); `Tests kept: none` is normal when a fix does not clear the keep bar. End with the model and harness that did the work.
+- Body: the problem in a sentence or two, then how you fixed it. In Verification, list your proof (including ephemeral repro output); `Tests kept: none` is normal when a fix does not clear the keep bar. Upload PR evidence to GitHub. Never commit it. End with the model and harness that did the work.
 - One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
 - When babysitting: watch the PR with your forge tooling and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
 

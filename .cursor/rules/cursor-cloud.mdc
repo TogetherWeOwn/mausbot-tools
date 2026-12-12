@@ -3,4 +3,4 @@ description: Cloud agent setup
 alwaysApply: true
 ---
 
-Install `rustup`; `rust-toolchain.toml` pins the compiler. Run `make setup`, then verify with `make check-changed`.
+Install `rustup`. Run `make setup`, then verify with `make check-changed`.
