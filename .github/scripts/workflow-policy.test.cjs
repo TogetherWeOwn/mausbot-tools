@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
-const { readdirSync, readFileSync } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const { existsSync, lstatSync, readdirSync, readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -31,16 +32,24 @@ const runsProjectCode = (block) =>
     block,
   );
 
-for (const { file, text } of workflows) {
+const actionsDir = join(__dirname, "..", "actions");
+const actions = readdirSync(actionsDir).map((name) => ({
+  file: `actions/${name}/action.yml`,
+  text: readFileSync(join(actionsDir, name, "action.yml"), "utf8").replace(/^\s*#.*\n/gm, ""),
+}));
+
+for (const { file, text } of [...workflows, ...actions]) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
-    for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
+    for (const m of text.matchAll(/^\s*-?\s*uses:\s*["']?([^\s#"']+)/gm)) {
       const ref = m[1];
       // ./ and $/ are actions in this repository; $/ reads them at the workflow's own commit.
       if (ref.startsWith("./") || ref.startsWith("$/") || ref.startsWith("docker://")) continue;
-      assert.match(ref, /@[0-9a-f]{40}$/, `${ref} is not pinned to a commit SHA`);
+      assert.match(ref, /@[0-9a-f]{40}$/, `Pin ${ref} to a full commit SHA`);
     }
   });
+}
 
+for (const { file, text } of workflows) {
   test(`${file}: permissions are declared, at the top or on every job`, () => {
     if (/^permissions:/m.test(text)) return;
     for (const [name, block] of Object.entries(jobs(text))) {
@@ -88,12 +97,6 @@ test("every job that checks out code does not keep the token unless it pushes", 
     }
   }
 });
-
-const actionsDir = join(__dirname, "..", "actions");
-const actions = readdirSync(actionsDir).map((name) => ({
-  file: `actions/${name}/action.yml`,
-  text: readFileSync(join(actionsDir, name, "action.yml"), "utf8").replace(/^\s*#.*\n/gm, ""),
-}));
 
 test("rust-toolchain.toml alone picks the Rust toolchain", () => {
   const own = [...workflows, ...actions]
@@ -146,12 +149,59 @@ test("CI runs every job for an unknown path, an unreadable diff, and a push to m
   assert.match(action, /mode=\(--full\)/, "A push to main is the backstop: it runs every job.");
 });
 
+function repositoryScripts(cwd, env) {
+  const args = ["ls-files", "-z", "--stage", "--cached", "--others", "--exclude-standard", "--", "scripts/"];
+  const entries = existsSync(join(cwd, ".git"))
+    ? execFileSync("git", args, { cwd, env, encoding: "utf8" }).split("\0")
+    : readdirSync(join(cwd, "scripts")).map((name) => `scripts/${name}`);
+
+  return entries.filter(Boolean).flatMap((entry) => {
+    const file = entry.startsWith("scripts/") ? entry : entry.slice(entry.indexOf("\t") + 1);
+    const path = join(cwd, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return [];
+    const text = readFileSync(path, "utf8");
+    const executable = entry.startsWith("100755 ") || (stat.mode & 0o111) !== 0;
+    if (/\.(md|mdx|txt)$/.test(file) && !executable && !text.startsWith("#!")) return [];
+    return [{ file, text }];
+  });
+}
+
+test("script checks include files staged executable even when the working tree ignores modes", (t) => {
+  const fs = require("node:fs");
+  const cwd = fs.mkdtempSync(join(require("node:os").tmpdir(), "script-modes-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const env = { HOME: cwd, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (...args) => execFileSync("git", args, { cwd, env });
+  git("init", "-q");
+  git("config", "core.filemode", "false");
+  fs.mkdirSync(join(cwd, "scripts"));
+  for (const name of ["guide.txt", "run.txt", "launch.mdx"]) {
+    fs.writeFileSync(join(cwd, "scripts", name), "echo sample\n", { mode: 0o644 });
+  }
+  git("add", "scripts/guide.txt");
+  git("add", "--chmod=+x", "scripts/run.txt", "scripts/launch.mdx");
+  assert.deepEqual(repositoryScripts(cwd, env).map((s) => s.file).sort(), ["scripts/launch.mdx", "scripts/run.txt"]);
+});
+
+const scripts = repositoryScripts(root);
+
+test("repository scripts start in strict Bash mode", () => {
+  for (const { file, text } of scripts) {
+    const [shebang, ...lines] = text.split("\n");
+    const first = lines.find((line) => !/^\s*(#|$)/.test(line));
+    const hint = `${file}: start with #!/usr/bin/env bash and set -euo pipefail before any commands`;
+    assert.match(shebang, /^#!\/(?:usr\/bin\/env bash|(?:usr\/)?bin\/bash)$/, hint);
+    assert.match(first?.trim() ?? "", /^set\s+-euo\s+pipefail(?:\s+#.*)?$/, hint);
+  }
+});
+
 test("cargo never rewrites Cargo.lock", () => {
-  const local = ["Makefile", ...readdirSync(join(root, "scripts")).map((name) => `scripts/${name}`)];
   const unlocked = [
     ...workflows,
     ...actions,
-    ...local.map((file) => ({ file, text: readFileSync(join(root, file), "utf8") })),
+    ...scripts,
+    { file: "Makefile", text: readFileSync(join(root, "Makefile"), "utf8") },
   ].flatMap(({ file, text }) =>
     [...text.matchAll(/\bcargo (?:build|check|clippy|test|fetch|run|doc)\b.*/g)]
       .filter(([command]) => !command.includes("--locked"))

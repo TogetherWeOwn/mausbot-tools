@@ -1106,6 +1106,9 @@ mod tests {
             |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}]});
         let settled_at = format_iso(now_ms() - if just_settled { 0 } else { 60_000 });
         let params = &request["params"];
+        let args = &params["arguments"];
+        let thread = args["threadId"].as_str().unwrap_or_default();
+        let report_thread = matches!(thread, "full-report" | "cut-report");
         match request["method"].as_str().unwrap_or_default() {
             "events/poll" => {
                 let stop = json!({"eventId": "e-1", "name": "thread.run_settled", "data": {"threadId": "t-1", "projectId": "p-1", "runId": RUN, "outcome": "completed", "occurredAt": settled_at}});
@@ -1114,7 +1117,7 @@ mod tests {
             }
             _ => match params["name"].as_str().unwrap_or_default() {
                 "t3_thread_list" => {
-                    let waiting = params["arguments"]["statuses"][0] == "waiting";
+                    let waiting = args["statuses"][0] == "waiting";
                     let (id, status) = if waiting {
                         ("t-2", "waiting")
                     } else {
@@ -1124,11 +1127,28 @@ mod tests {
                         json!({"threads": [{"threadId": id, "projectId": "p-1", "status": status, "latestRunId": RUN, "updatedAt": settled_at, "relationshipToParent": null, "itemCount": 5}]}),
                     )
                 }
+                "list_thread_pull_requests" if report_thread => tool_text(json!({
+                    "pullRequests": [{"repository": "org/repo", "number": 7, "state": "merged"}]
+                })),
+                "t3_thread_read" if report_thread => {
+                    let run = format!("run:thread:{thread}:ordinal:3");
+                    let item = if args["afterPosition"] == 571 {
+                        json!({
+                            "position": 581, "type": "assistant_message", "runId": run,
+                            "text": "All changes merged", "textTruncated": thread == "cut-report"
+                        })
+                    } else {
+                        json!({"position": 571, "type": "assistant_message", "runId": run, "text": "Running checks."})
+                    };
+                    tool_text(
+                        json!({"thread": {"threadId": thread}, "items": [item], "nextPosition": 581}),
+                    )
+                }
                 "list_thread_pull_requests" => {
                     json!({"content": [{"type": "text", "text": "unavailable"}], "isError": true})
                 }
                 _ => {
-                    let activity = params["arguments"]["view"] == "activity";
+                    let activity = args["view"] == "activity";
                     let item = if activity {
                         json!({"type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
                     } else {
@@ -1281,6 +1301,21 @@ mod tests {
             occurred_at_ms: 0,
             is_subagent_child: false,
         }
+    }
+
+    #[test]
+    fn a_truncated_report_beyond_the_first_page_still_wakes_after_merge() {
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let mut state = State::default();
+        for thread in ["full-report", "cut-report"] {
+            let event = settled(thread, thread, 3);
+            assert!(handle(&mcp, &routes(), &mut state, &mut HashMap::new(), &event).unwrap());
+        }
+        assert_eq!(
+            queued(&state),
+            [(WakeKind::Parked, "cut-report", "bot-default")]
+        );
+        assert!(state.outbox[0].wake.text.contains("All changes merged…"));
     }
 
     #[test]

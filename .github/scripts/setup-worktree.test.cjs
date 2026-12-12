@@ -1,9 +1,27 @@
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
+
+test("moving a workspace manifest into docs still runs the Rust checks", (t) => {
+  const cwd = fs.mkdtempSync(join(tmpdir(), "check-changed-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const env = { HOME: cwd, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1" };
+  const run = (cmd, ...args) => execFileSync(cmd, args, { cwd, env, encoding: "utf8" }).trim();
+  run("git", "init", "-q");
+  run("git", "config", "diff.renames", "true");
+  const script = "scripts/check-changed.sh";
+  for (const dir of ["scripts", "crates/tool", "docs"]) fs.mkdirSync(join(cwd, dir), { recursive: true });
+  fs.copyFileSync(join(__dirname, "../..", script), join(cwd, script));
+  fs.writeFileSync(join(cwd, "Makefile"), "policy fmt-check lint typecheck test:\n\t@echo $@\n");
+  fs.writeFileSync(join(cwd, "crates/tool/Cargo.toml"), "[package]\n");
+  run("git", "add", ".");
+  const base = run("git", "write-tree");
+  run("git", "mv", "crates/tool/Cargo.toml", "docs/retired.toml");
+  assert.match(run("bash", script, base), /^test$/m);
+});
 
 test("setup keeps a real .env, and leaves a marker however it ends", (t) => {
   const dir = fs.mkdtempSync(join(tmpdir(), "setup-worktree-"));
