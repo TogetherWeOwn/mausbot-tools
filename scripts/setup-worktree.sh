@@ -34,16 +34,12 @@ cd "$worktree"
 git config core.hooksPath .githooks
 cargo fetch --locked 2>&1 | tee "$log"
 
-# shellcheck disable=SC2043
-for file in .env; do
-  source_file="$T3CODE_PROJECT_ROOT/$file"
-  [ -e "$source_file" ] || [ -L "$source_file" ] || continue
-  if [ ! -f "$source_file" ]; then
-    echo "Skipping $file: $source_file is not a regular file." >&2
-    continue
+source_file="$T3CODE_PROJECT_ROOT/.env"
+target="$worktree/.env"
+if [ ! -f "$source_file" ]; then
+  if [ -e "$source_file" ] || [ -L "$source_file" ]; then
+    echo "Skipping .env: $source_file is not a regular file." >&2
   fi
-  target="$worktree/$file"
-  if [ -e "$target" ] && [ ! -L "$target" ]; then continue; fi
-  mkdir -p "$(dirname "$target")"
+elif [ ! -e "$target" ] || [ -L "$target" ]; then
   ln -sfn "$source_file" "$target"
-done
+fi
