@@ -177,15 +177,15 @@ impl Mcp {
     }
 
     pub fn snapshot(&self, thread_id: &str, run_id: &str) -> Result<Snapshot, McpError> {
-        let mut page = self.read_thread(json!({"threadId": thread_id, "view": "messages", "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
-        if let Some(shown) = hidden_newer(&page) {
-            let more = self.read_thread(json!({"threadId": thread_id, "view": "messages", "afterPosition": shown, "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1}))?;
-            merge_items(&mut page, &more);
-        }
-        let mut snapshot = header_snapshot(&page);
-        snapshot.facts.title = title_of(&page);
-        snapshot.facts.last_message = last_message(&page, run_id);
-        Ok(snapshot)
+        read_snapshot(run_id, |cursor| {
+            let mut args = json!({"threadId": thread_id, "view": "messages", "limit": 5, "maxCharsPerItem": LAST_MESSAGE_CHARS, "runLimit": 1});
+            match cursor {
+                MessageCursor::Newest => {}
+                MessageCursor::After(pos) => args["afterPosition"] = json!(pos),
+                MessageCursor::Before(pos) => args["beforePosition"] = json!(pos),
+            }
+            self.read_thread(args)
+        })
     }
 
     pub fn run_error(&self, thread_id: &str, run_id: &str) -> Result<Option<String>, McpError> {
@@ -623,32 +623,84 @@ fn newest_item(page: &Value, wanted: impl Fn(&Value) -> bool) -> Option<&Value> 
         })
 }
 
-/// A newest-messages read can leave out the newest item (2026-12-08: a run's final report at 581
-/// missing from a page that ended at 571); reading after the last shown position returns it.
-fn hidden_newer(page: &Value) -> Option<i64> {
-    let shown = page
-        .get("items")?
-        .as_array()?
-        .iter()
-        .filter_map(|item| item.get("position").and_then(Value::as_i64))
-        .max()?;
-    let next = page.get("nextPosition").and_then(Value::as_i64)?;
-    (next > shown).then_some(shown)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageCursor {
+    Newest,
+    After(i64),
+    Before(i64),
 }
 
-fn merge_items(page: &mut Value, more: &Value) {
-    let Some(extra) = more.get("items").and_then(Value::as_array) else {
-        return;
-    };
-    let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for item in extra {
-        let pos = item.get("position");
-        if pos.is_none() || !items.iter().any(|i| i.get("position") == pos) {
-            items.push(item.clone());
+fn read_snapshot(
+    run_id: &str,
+    mut read: impl FnMut(MessageCursor) -> Result<Value, McpError>,
+) -> Result<Snapshot, McpError> {
+    let mut page = read(MessageCursor::Newest)?;
+    let mut snapshot = header_snapshot(&page);
+    snapshot.facts.title = title_of(&page);
+    let mut cursor = MessageCursor::Newest;
+    let mut earlier = None;
+    let mut report = None;
+    while let Some((shown, next)) = message_positions(&page) {
+        let more = page["hasMore"] == true;
+        if next < shown {
+            break;
         }
+        // A newest read can omit the end even with hasMore=false.
+        let newer = match cursor {
+            MessageCursor::After(prev) => {
+                if shown <= prev {
+                    break;
+                }
+                next > shown || more
+            }
+            MessageCursor::Newest => {
+                earlier = page["earlierPosition"].as_i64().filter(|_| more);
+                next > shown || (more && earlier.is_none())
+            }
+            MessageCursor::Before(prev) => {
+                if shown > prev || next > shown {
+                    break;
+                }
+                earlier = page["earlierPosition"]
+                    .as_i64()
+                    .filter(|&pos| more && pos < prev);
+                false
+            }
+        };
+        if let Some(item) = last_assistant(&page, run_id) {
+            report = Some(item.clone());
+        }
+
+        cursor = if newer {
+            MessageCursor::After(shown)
+        } else if let Some(item) = report {
+            snapshot.facts.last_message = item["textTruncated"]
+                .as_bool()
+                .and_then(|_| item_text(&item));
+            break;
+        } else if let Some(pos) = earlier {
+            MessageCursor::Before(pos)
+        } else {
+            break;
+        };
+        page = match read(cursor) {
+            Ok(page) => page,
+            Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+            Err(McpError::Failed(_)) => break,
+        };
     }
+    Ok(snapshot)
+}
+
+fn message_positions(page: &Value) -> Option<(i64, i64)> {
+    let mut shown = None;
+    for item in page["items"].as_array()? {
+        if item["type"].as_str()? == "assistant_message" {
+            item["runId"].as_str()?;
+        }
+        shown = shown.max(Some(item["position"].as_i64()?));
+    }
+    Some((shown?, page["nextPosition"].as_i64()?))
 }
 
 fn item_text(item: &Value) -> Option<String> {
@@ -664,12 +716,11 @@ fn item_text(item: &Value) -> Option<String> {
     })
 }
 
-fn last_message(page: &Value, run_id: &str) -> Option<String> {
+fn last_assistant<'a>(page: &'a Value, run_id: &str) -> Option<&'a Value> {
     newest_item(page, |item| {
         item_is(item, "assistant_message")
             && item.get("runId").and_then(Value::as_str) == Some(run_id)
     })
-    .and_then(item_text)
 }
 
 fn questions_text(text: &str) -> String {
@@ -999,15 +1050,19 @@ mod tests {
             {"type": "assistant_message", "runId": "r7", "text": "Working on it", "textTruncated": false},
         ]);
         assert_eq!(
-            last_message(&page(items, false), "r7").as_deref(),
+            last_assistant(&page(items, false), "r7")
+                .and_then(item_text)
+                .as_deref(),
             Some("Done. PR #4 merged.")
         );
         let cut = json!([{"type": "assistant_message", "runId": "r7", "text": "Long", "textTruncated": true}]);
         assert_eq!(
-            last_message(&page(cut, false), "r7").as_deref(),
+            last_assistant(&page(cut, false), "r7")
+                .and_then(item_text)
+                .as_deref(),
             Some("Long…")
         );
-        assert_eq!(last_message(&page(json!([]), false), "r7"), None);
+        assert_eq!(last_assistant(&page(json!([]), false), "r7"), None);
     }
 
     #[test]
@@ -1017,9 +1072,156 @@ mod tests {
             {"position": 571, "type": "assistant_message", "runId": "r60", "text": "Final report"},
         ]);
         assert_eq!(
-            last_message(&page(items, false), "r60").as_deref(),
+            last_assistant(&page(items, false), "r60")
+                .and_then(item_text)
+                .as_deref(),
             Some("Final report")
         );
+    }
+
+    fn splits(items: &[Value], mut code: usize) -> Vec<&[Value]> {
+        let mut pages = Vec::new();
+        let mut start = 0;
+        for i in 1..items.len() {
+            let boundary = code % 3;
+            code /= 3;
+            if boundary != 0 {
+                pages.push(&items[start..i]);
+                start = if boundary == 2 { i - 1 } else { i };
+            }
+        }
+        pages.push(&items[start..]);
+        pages
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Paging {
+        HiddenEnd,
+        Forward,
+        Backward,
+    }
+
+    fn replay(run_id: &str, pages: &[&[Value]], mode: Paging) -> Snapshot {
+        let end = |items: &[Value]| items.last().unwrap()["position"].as_i64().unwrap();
+        let mut iter = pages.iter();
+        let mut cursor = MessageCursor::Newest;
+        let snapshot = read_snapshot(run_id, |request| {
+            assert_eq!(request, cursor);
+            let mut items = iter.next().unwrap().to_vec();
+            let pos = end(&items);
+            let more = !iter.as_slice().is_empty();
+            if matches!(mode, Paging::Backward) {
+                cursor = MessageCursor::Before(pos);
+                items.reverse();
+                Ok(json!({
+                    "items": items, "earlierPosition": pos, "hasMore": more,
+                    "nextPosition": end(&items)
+                }))
+            } else {
+                cursor = MessageCursor::After(pos);
+                let hidden = matches!(mode, Paging::HiddenEnd);
+                Ok(json!({
+                    "items": items, "hasMore": more && !hidden,
+                    "nextPosition": if hidden { end(pages.last().unwrap()) } else { pos }
+                }))
+            }
+        })
+        .unwrap();
+        assert!(
+            matches!(mode, Paging::Backward) || iter.next().is_none(),
+            "pages={pages:?}"
+        );
+        snapshot
+    }
+
+    #[test]
+    fn every_report_pagination_matches_the_ordered_transcript() {
+        use crate::decide::{Decision, Routes, decide};
+
+        let event = parse_event(&settled_event()).unwrap();
+        let EventKind::RunSettled { run_id, .. } = &event.kind else {
+            unreachable!()
+        };
+        let routes = Routes {
+            default: Some("bot".into()),
+            ..Routes::default()
+        };
+        let prs = parse_pull_requests(&json!({"pullRequests": [
+            {"repository": "org/repo", "number": 7, "state": "merged"}
+        ]}));
+        let decision = |mut snapshot: Snapshot| {
+            snapshot.facts.pull_requests.clone_from(&prs);
+            decide(&event, &snapshot, &routes)
+        };
+        let assistant = |id: &str, text: &str, cut: bool| json!({"type": "assistant_message", "runId": id, "text": text, "textTruncated": cut});
+        let older = assistant("older", "Old question?", false);
+        let update = assistant(run_id, "Working", false);
+        let question = assistant(run_id, "Approve?", false);
+        let user = json!({"type": "user_message", "text": "Reply"});
+        let mut cases = 0;
+        for len in 1..=8_usize {
+            for (prior, last, wake) in [
+                (&update, question.clone(), true),
+                (&update, assistant(run_id, "NEEDS review", false), true),
+                (&update, assistant(run_id, "Blocked", false), true),
+                (&update, assistant(run_id, "Merged", true), true),
+                (&update, assistant(run_id, " ", false), true),
+                (&question, assistant(run_id, "Merged", false), false),
+                (&older, older.clone(), true),
+                (&question, user.clone(), true),
+            ] {
+                let mut items = vec![prior.clone(); len];
+                if len > 2 {
+                    items[0] = older.clone();
+                }
+                items[len - 1] = last;
+                for (i, item) in items.iter_mut().enumerate() {
+                    item["position"] = json!(10 * (i + 1));
+                }
+                let mut full = Snapshot::default();
+                full.facts.last_message = items
+                    .iter()
+                    .rev()
+                    .find(|item| item["type"] == "assistant_message" && item["runId"] == *run_id)
+                    .and_then(item_text);
+                let expected = decision(full);
+                assert_eq!(matches!(expected, Decision::Wake(_)), wake);
+                for mode in [Paging::HiddenEnd, Paging::Forward, Paging::Backward] {
+                    if matches!(mode, Paging::Backward) {
+                        items.reverse();
+                    }
+                    for code in 0..3_usize.pow((len - 1) as u32) {
+                        let pages = splits(&items, code);
+                        let actual = decision(replay(run_id, &pages, mode));
+                        assert_eq!(actual, expected, "{mode:?} pages={pages:?}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 78_720);
+    }
+
+    #[test]
+    fn incomplete_pages_cannot_certify_an_earlier_update_as_final() {
+        let update = json!({"position": 1, "type": "assistant_message", "runId": "r", "text": "Merged", "textTruncated": false});
+        let first = json!({"items": [update], "nextPosition": 2});
+        for next in [
+            Ok(json!({"items": [], "nextPosition": 2})),
+            Ok(json!({"items": [update], "nextPosition": 1})),
+            Ok(
+                json!({"items": [{"position": 2, "type": "assistant_message", "text": "Approve?"}], "nextPosition": 2}),
+            ),
+            Ok(json!({"items": [{"position": 2, "type": "user_message"}]})),
+            Ok(
+                json!({"items": [{"type": "assistant_message", "runId": "r", "text": "Approve?"}], "nextPosition": 2}),
+            ),
+            Err(McpError::Failed("offline".into())),
+        ] {
+            let mut pages = [Ok(first.clone()), next].into_iter();
+            let snapshot = read_snapshot("r", |_| pages.next().unwrap()).unwrap();
+            assert_eq!(snapshot.facts.last_message, None);
+        }
     }
 
     #[test]
@@ -1032,16 +1234,24 @@ mod tests {
             false,
         );
         first["nextPosition"] = json!(582);
-        assert_eq!(hidden_newer(&first), Some(571));
         let more = json!({"items": [
             {"position": 571, "type": "assistant_message", "runId": "r60", "text": "Slow plays split"},
-            {"position": 581, "type": "assistant_message", "runId": "r60", "text": "The work is merged"},
+            {"position": 581, "type": "assistant_message", "runId": "r60", "text": "The work is merged", "textTruncated": false},
         ], "nextPosition": 581});
-        assert_eq!(hidden_newer(&more), None);
-        merge_items(&mut first, &more);
-        assert_eq!(first["items"].as_array().unwrap().len(), 3);
+        let mut pages = [
+            (MessageCursor::Newest, first),
+            (MessageCursor::After(571), more),
+        ]
+        .into_iter();
+        let snapshot = read_snapshot("r60", |after| {
+            let (expected, page) = pages.next().unwrap();
+            assert_eq!(after, expected);
+            Ok(page)
+        })
+        .unwrap();
+        assert_eq!(snapshot.facts.title, "Fix it");
         assert_eq!(
-            last_message(&first, "r60").as_deref(),
+            snapshot.facts.last_message.as_deref(),
             Some("The work is merged")
         );
     }
