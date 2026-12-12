@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
-const { readdirSync, readFileSync } = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const { existsSync, lstatSync, readdirSync, readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -148,10 +149,16 @@ test("CI runs every job for an unknown path, an unreadable diff, and a push to m
   assert.match(action, /mode=\(--full\)/, "A push to main is the backstop: it runs every job.");
 });
 
-const scripts = readdirSync(join(root, "scripts")).map((name) => ({
-  file: `scripts/${name}`,
-  text: readFileSync(join(root, "scripts", name), "utf8"),
-}));
+const scriptPaths = existsSync(join(root, ".git"))
+  ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "scripts/"], {
+      cwd: root,
+      encoding: "utf8",
+    }).split("\0")
+  : readdirSync(join(root, "scripts")).map((name) => `scripts/${name}`);
+
+const scripts = scriptPaths
+  .filter((file) => file && lstatSync(join(root, file), { throwIfNoEntry: false }))
+  .map((file) => ({ file, text: readFileSync(join(root, file), "utf8") }));
 
 test("repository scripts start in strict Bash mode", () => {
   for (const { file, text } of scripts) {
