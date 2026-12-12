@@ -658,13 +658,13 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 pub fn superseded(events: &[Event]) -> HashSet<usize> {
-    let mut newest: HashMap<&str, usize> = HashMap::new();
+    let mut newest = HashMap::new();
     let mut older = HashSet::new();
-    for (index, event) in events.iter().enumerate() {
-        if matches!(event.kind, EventKind::RunSettled { .. })
-            && let Some(previous) = newest.insert(&event.thread_id, index)
+    for (index, event) in events.iter().enumerate().rev() {
+        if let EventKind::RunSettled { run_id, .. } = &event.kind
+            && *newest.entry(&event.thread_id).or_insert(run_id) != run_id
         {
-            older.insert(previous);
+            older.insert(index);
         }
     }
     older

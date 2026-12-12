@@ -1132,7 +1132,9 @@ mod tests {
                 })),
                 "t3_thread_read" if report_thread => {
                     let run = format!("run:thread:{thread}:ordinal:3");
-                    let item = if args["afterPosition"] == 571 {
+                    let item = if args["afterPosition"].is_null() {
+                        json!({"position": 560, "type": "assistant_message", "runId": "older", "text": "Question?"})
+                    } else if args["afterPosition"] == 571 {
                         json!({
                             "position": 581, "type": "assistant_message", "runId": run,
                             "text": "All changes merged", "textTruncated": thread == "cut-report"
@@ -1308,8 +1310,10 @@ mod tests {
         let mcp = Mcp::new(fake_t3().url, "token".into());
         let mut state = State::default();
         for thread in ["full-report", "cut-report"] {
-            let event = settled(thread, thread, 3);
-            assert!(handle(&mcp, &routes(), &mut state, &mut HashMap::new(), &event).unwrap());
+            for id in ["poll", "reconcile"] {
+                let event = settled(id, thread, 3);
+                assert!(handle(&mcp, &routes(), &mut state, &mut HashMap::new(), &event).unwrap());
+            }
         }
         assert_eq!(
             queued(&state),
@@ -1323,6 +1327,7 @@ mod tests {
         let batch = [
             settled("e1", "t1", 2),
             settled("e2", "t1", 3),
+            settled("replay", "t1", 3),
             settled("e3", "t2", 5),
         ];
         let mut decided = HashSet::new();
