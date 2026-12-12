@@ -31,16 +31,24 @@ const runsProjectCode = (block) =>
     block,
   );
 
-for (const { file, text } of workflows) {
+const actionsDir = join(__dirname, "..", "actions");
+const actions = readdirSync(actionsDir).map((name) => ({
+  file: `actions/${name}/action.yml`,
+  text: readFileSync(join(actionsDir, name, "action.yml"), "utf8").replace(/^\s*#.*\n/gm, ""),
+}));
+
+for (const { file, text } of [...workflows, ...actions]) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
-    for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
+    for (const m of text.matchAll(/^\s*-?\s*uses:\s*["']?([^\s#"']+)/gm)) {
       const ref = m[1];
       // ./ and $/ are actions in this repository; $/ reads them at the workflow's own commit.
       if (ref.startsWith("./") || ref.startsWith("$/") || ref.startsWith("docker://")) continue;
-      assert.match(ref, /@[0-9a-f]{40}$/, `${ref} is not pinned to a commit SHA`);
+      assert.match(ref, /@[0-9a-f]{40}$/, `Pin ${ref} to a full commit SHA`);
     }
   });
+}
 
+for (const { file, text } of workflows) {
   test(`${file}: permissions are declared, at the top or on every job`, () => {
     if (/^permissions:/m.test(text)) return;
     for (const [name, block] of Object.entries(jobs(text))) {
@@ -88,12 +96,6 @@ test("every job that checks out code does not keep the token unless it pushes", 
     }
   }
 });
-
-const actionsDir = join(__dirname, "..", "actions");
-const actions = readdirSync(actionsDir).map((name) => ({
-  file: `actions/${name}/action.yml`,
-  text: readFileSync(join(actionsDir, name, "action.yml"), "utf8").replace(/^\s*#.*\n/gm, ""),
-}));
 
 test("rust-toolchain.toml alone picks the Rust toolchain", () => {
   const own = [...workflows, ...actions]
@@ -146,12 +148,27 @@ test("CI runs every job for an unknown path, an unreadable diff, and a push to m
   assert.match(action, /mode=\(--full\)/, "A push to main is the backstop: it runs every job.");
 });
 
+const scripts = readdirSync(join(root, "scripts")).map((name) => ({
+  file: `scripts/${name}`,
+  text: readFileSync(join(root, "scripts", name), "utf8"),
+}));
+
+test("repository scripts start in strict Bash mode", () => {
+  for (const { file, text } of scripts) {
+    const [shebang, ...lines] = text.split("\n");
+    const first = lines.find((line) => !/^\s*(#|$)/.test(line));
+    const hint = `${file}: start with #!/usr/bin/env bash and set -euo pipefail before any commands`;
+    assert.match(shebang, /^#!\/(?:usr\/bin\/env bash|(?:usr\/)?bin\/bash)$/, hint);
+    assert.match(first?.trim() ?? "", /^set\s+-euo\s+pipefail(?:\s+#.*)?$/, hint);
+  }
+});
+
 test("cargo never rewrites Cargo.lock", () => {
-  const local = ["Makefile", ...readdirSync(join(root, "scripts")).map((name) => `scripts/${name}`)];
   const unlocked = [
     ...workflows,
     ...actions,
-    ...local.map((file) => ({ file, text: readFileSync(join(root, file), "utf8") })),
+    ...scripts,
+    { file: "Makefile", text: readFileSync(join(root, "Makefile"), "utf8") },
   ].flatMap(({ file, text }) =>
     [...text.matchAll(/\bcargo (?:build|check|clippy|test|fetch|run|doc)\b.*/g)]
       .filter(([command]) => !command.includes("--locked"))

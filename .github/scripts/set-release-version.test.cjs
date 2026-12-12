@@ -1,6 +1,26 @@
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { join, relative, sep } = require("node:path");
 const test = require("node:test");
-const { setReleaseVersion } = require("./set-release-version.cjs");
+const { RELEASE_VERSION_FILES, setReleaseVersion } = require("./set-release-version.cjs");
+
+test("each tool has its own crate and a release version in its manifest and lockfile", () => {
+  const args = ["metadata", "--format-version=1", "--no-deps", "--locked", "--offline"];
+  const cwd = join(__dirname, "..", "..");
+  const { packages, workspace_root } = JSON.parse(execFileSync("cargo", args, { cwd }));
+  for (const { name, manifest_path, targets } of packages) {
+    const manifest = relative(workspace_root, manifest_path).split(sep).join("/");
+    assert.ok(targets.filter((t) => t.kind.includes("bin")).length <= 1, `${name}: give each binary its own crate`);
+    assert.ok(
+      RELEASE_VERSION_FILES.some((f) => f.kind === "cargo-toml" && f.path === manifest),
+      `Add ${manifest} to RELEASE_VERSION_FILES in set-release-version.cjs`,
+    );
+    assert.ok(
+      RELEASE_VERSION_FILES.some((f) => f.kind === "lock-package" && f.path === "Cargo.lock" && f.name === name),
+      `Add the Cargo.lock entry for ${name} to RELEASE_VERSION_FILES in set-release-version.cjs`,
+    );
+  }
+});
 
 test("rewrites only the top-level version of a package.json", () => {
   const source = '{\n  "name": "app",\n  "version": "1.2.3",\n  "dependencies": {\n    "version": "9.9.9"\n  }\n}\n';
