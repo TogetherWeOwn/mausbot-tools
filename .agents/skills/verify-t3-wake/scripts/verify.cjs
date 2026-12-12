@@ -1,0 +1,184 @@
+#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const { createServer } = require("node:http");
+const { resolve } = require("node:path");
+
+const routes = {
+  projects: { "p-1": { bot: "bot-lead" } },
+  bots: { sample: "bot-driver" },
+  approval: "bot-approval",
+};
+const token = "verification-placeholder";
+const streams = {
+  "thread.needs_input": [
+    { threadId: "ask", kind: "user_input", requestId: "q1" },
+    { threadId: "confirm", kind: "approval", requestId: "a1" },
+  ],
+  "thread.run_settled": [1, 2].map((n) => ({
+    threadId: "job",
+    runId: `run:thread:job:ordinal:${n}`,
+    outcome: "completed",
+  })),
+  "thread.input_resolved": [{ threadId: "ask", requestId: "q1" }],
+};
+const occurredAt = new Date(Date.now() - 90_000).toISOString();
+
+function readTool(name, { threadId, afterPosition, view }) {
+  if (name === "t3_thread_list") return { threads: [] };
+  if (name === "list_thread_pull_requests") return { pullRequests: [] };
+  assert.equal(name, "t3_thread_read");
+  const thread = { threadId, title: "Sample", runCount: 2 };
+  if (view === "activity") {
+    const item = threadId === "ask"
+      ? { type: "user_input_request", text: "Which job?" }
+      : { type: "approval_request", text: "Allow the job?" };
+    return { thread, items: [item] };
+  }
+  const items = afterPosition === -1 && threadId === "ask"
+    ? [{ type: "user_message", text: "driver: sample/conv-1" }]
+    : [];
+  return { thread, items };
+}
+
+async function respond(req, res, polls) {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  assert.equal(req.url, "/mcp");
+  assert.ok(req.headers.authorization === `Bearer ${token}`, "wrong scratch token");
+  const { id, method, params } = JSON.parse(body);
+  const { name, cursor, arguments: args } = params;
+  console.log(method, name, JSON.stringify(args), "cursor", cursor ?? null);
+  let result;
+  if (method === "events/poll") {
+    polls[name] = cursor ?? null;
+    const events = streams[name].map((data, i) => ({
+      name,
+      eventId: `${name}-${i}`,
+      data: { projectId: "p-1", occurredAt, ...data },
+    }));
+    result = { cursor: `next-${name}`, events };
+  } else {
+    assert.equal(method, "tools/call");
+    const text = JSON.stringify(readTool(name, args));
+    result = { content: [{ type: "text", text }] };
+  }
+  res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
+
+const sender = `#!/bin/sh
+printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"
+task=$4
+if [ "$task" = new ]; then task=task-$2; fi
+printf '{"taskId":"%s"}\\n' "$task"
+`;
+
+async function runOnce(env, flags) {
+  console.log(env.BINARY, flags);
+  const args = ["-qec", `exec "$BINARY" ${flags}`, "/dev/null"];
+  const child = spawn("/usr/bin/script", args, {
+    cwd: env.HOME,
+    env,
+    timeout: 10_000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let log = "";
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.setEncoding("utf8").on("data", (chunk) => {
+      log += chunk;
+    });
+  }
+  const [code, signal] = await once(child, "close");
+  assert.ok(!log.includes(token), "token in output");
+  console.log(log.replaceAll("\r", "").trimEnd());
+  console.log("exit", signal ?? code);
+  assert.equal(code, 0);
+  return log;
+}
+
+async function verify(mode) {
+  assert.ok(["doctor", "restart"].includes(mode), "usage: verify.cjs doctor|restart");
+  const dry = mode === "doctor";
+  const polls = {};
+  let requestError;
+  const server = createServer((req, res) => {
+    respond(req, res, polls).catch((error) => {
+      requestError = error;
+      res.writeHead(400).end();
+    });
+  });
+  const root = fs.mkdtempSync(resolve("target/wake-scratch-"));
+  try {
+    const state = `${root}/state`;
+    fs.mkdirSync(state);
+    fs.writeFileSync(`${root}/routes.json`, JSON.stringify(routes));
+    fs.writeFileSync(`${root}/token`, token, { mode: 0o600 });
+    fs.writeFileSync(`${root}/openmausbot`, sender, { mode: 0o700 });
+    fs.writeFileSync(`${root}/calls`, "");
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const env = {
+      HOME: root,
+      PATH: root,
+      SHELL: "/bin/sh",
+      BINARY: resolve("target/debug/t3-wake"),
+      T3_WAKE_CONFIG_DIR: root,
+      T3_WAKE_STATE_DIR: state,
+      T3_WAKE_URL: `http://127.0.0.1:${server.address().port}/mcp`,
+    };
+    console.log(JSON.stringify({ env, routes, streams, occurredAt }));
+    let cursors = {};
+    for (let tick = 1; tick <= (dry ? 1 : 2); tick++) {
+      console.log("tick", tick);
+      const log = await runOnce(env, dry ? "--dry-run --once" : "--once");
+      assert.ifError(requestError);
+      for (const name of Object.keys(streams)) assert.equal(polls[name], cursors[name] ?? null);
+      assert.doesNotMatch(log, /unavailable|rejected|failed:|cannot save/);
+      assert.match(log, /request=q1 .*wake\(question\)/);
+      assert.match(log, /request=a1 .*wake\(approval\)/);
+      assert.match(log, /run=1 .*skip\(Superseded\)/);
+      assert.match(log, /run=2 .*wake\(parked\)/);
+      assert.match(log, /input_resolved request=q1 .*skip\(InputResolved\)/);
+      const calls = fs.readFileSync(`${root}/calls`, "utf8").split("\n").filter(Boolean);
+      console.log("sender calls", calls, "state files", fs.readdirSync(state));
+      if (dry) {
+        assert.deepEqual(calls, []);
+        assert.deepEqual(fs.readdirSync(state), []);
+        assert.equal(log.match(/would send/g)?.length, 3);
+        assert.match(log, /would send bot=bot-lead .*wakes=1 to=new/);
+        assert.match(log, /would send bot=bot-driver .*wakes=1 to=driver conv=conv-1/);
+        assert.match(log, /would send bot=bot-approval .*wakes=1 to=new/);
+      } else {
+        const saved = JSON.parse(fs.readFileSync(`${state}/state.json`, "utf8"));
+        const heartbeat = fs.readFileSync(`${state}/heartbeat`, "utf8");
+        console.log("heartbeat", heartbeat, "state", JSON.stringify(saved));
+        assert.match(heartbeat, /^\d+$/);
+        assert.deepEqual(calls.sort(), [
+          "send bot-approval --task new",
+          "send bot-driver --task conv-1",
+          "send bot-lead --task new",
+        ]);
+        assert.deepEqual(saved.wakes.map((w) => [w.kind, w.bot, w.run_ordinal ?? w.request_id]).sort(), [
+          ["approval", "bot-approval", "a1"],
+          ["parked", "bot-lead", 2],
+          ["question", "bot-driver", "q1"],
+        ]);
+        assert.equal(saved.wakes.find((w) => w.request_id === "q1").acted, true);
+        assert.deepEqual(saved.outbox, []);
+        cursors = saved.cursors;
+        for (const name of Object.keys(streams)) assert.equal(cursors[name], `next-${name}`);
+      }
+    }
+  } finally {
+    server.close();
+    fs.rmSync(root, { recursive: true });
+  }
+  console.log(mode, "passed");
+}
+
+verify(process.argv[2]).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
