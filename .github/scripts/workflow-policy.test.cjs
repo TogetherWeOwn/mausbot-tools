@@ -149,21 +149,42 @@ test("CI runs every job for an unknown path, an unreadable diff, and a push to m
   assert.match(action, /mode=\(--full\)/, "A push to main is the backstop: it runs every job.");
 });
 
-const scriptPaths = existsSync(join(root, ".git"))
-  ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "scripts/"], {
-      cwd: root,
-      encoding: "utf8",
-    }).split("\0")
-  : readdirSync(join(root, "scripts")).map((name) => `scripts/${name}`);
+function repositoryScripts(cwd, env) {
+  const args = ["ls-files", "-z", "--stage", "--cached", "--others", "--exclude-standard", "--", "scripts/"];
+  const entries = existsSync(join(cwd, ".git"))
+    ? execFileSync("git", args, { cwd, env, encoding: "utf8" }).split("\0")
+    : readdirSync(join(cwd, "scripts")).map((name) => `scripts/${name}`);
 
-const scripts = scriptPaths.filter(Boolean).flatMap((file) => {
-  const path = join(root, file);
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return [];
-  const text = readFileSync(path, "utf8");
-  if (/\.(md|mdx|txt)$/.test(file) && !(stat.mode & 0o111) && !text.startsWith("#!")) return [];
-  return [{ file, text }];
+  return entries.filter(Boolean).flatMap((entry) => {
+    const file = entry.startsWith("scripts/") ? entry : entry.slice(entry.indexOf("\t") + 1);
+    const path = join(cwd, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return [];
+    const text = readFileSync(path, "utf8");
+    const executable = entry.startsWith("100755 ") || (stat.mode & 0o111) !== 0;
+    if (/\.(md|mdx|txt)$/.test(file) && !executable && !text.startsWith("#!")) return [];
+    return [{ file, text }];
+  });
+}
+
+test("script checks include files staged executable even when the working tree ignores modes", (t) => {
+  const fs = require("node:fs");
+  const cwd = fs.mkdtempSync(join(require("node:os").tmpdir(), "script-modes-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const env = { HOME: cwd, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (...args) => execFileSync("git", args, { cwd, env });
+  git("init", "-q");
+  git("config", "core.filemode", "false");
+  fs.mkdirSync(join(cwd, "scripts"));
+  for (const name of ["guide.txt", "run.txt", "launch.mdx"]) {
+    fs.writeFileSync(join(cwd, "scripts", name), "echo sample\n", { mode: 0o644 });
+  }
+  git("add", "scripts/guide.txt");
+  git("add", "--chmod=+x", "scripts/run.txt", "scripts/launch.mdx");
+  assert.deepEqual(repositoryScripts(cwd, env).map((s) => s.file).sort(), ["scripts/launch.mdx", "scripts/run.txt"]);
 });
+
+const scripts = repositoryScripts(root);
 
 test("repository scripts start in strict Bash mode", () => {
   for (const { file, text } of scripts) {
