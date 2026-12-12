@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_resends_the_same_message_and_a_newer_stop_waits_for_the_next() {
+    fn a_retry_keeps_the_original_bundle_even_after_fallback() {
         use crate::decide::WakeKind::Parked;
         let mut state = State::default();
         state.queue(queued("t1", Some("conv-1"), Parked, 0));
@@ -644,11 +644,22 @@ mod tests {
         }
         state.outbox.extend(tried);
         state.queue(queued("t3", Some("conv-1"), Parked, 0));
-        let due = state.take_due(BUNDLE_MS + 2_000, &Routes::default());
+        let mut due = state.take_due(BUNDLE_MS + 2_000, &Routes::default());
         let threads: Vec<Vec<&str>> = due
             .iter()
             .map(|b| b.iter().map(|q| q.wake.thread_id.as_str()).collect())
             .collect();
         assert_eq!(threads, [vec!["t1", "t2"], vec!["t3"]]);
+
+        let routes = Routes {
+            default: Some("bot-b".into()),
+            ..Routes::default()
+        };
+        let mut bundle = due.remove(0);
+        for queued in &mut bundle {
+            assert!(routes.fall_back(&mut queued.wake));
+        }
+        state.outbox.extend(bundle.clone());
+        assert_eq!(state.take_due(BUNDLE_MS + 3_000, &routes), [bundle]);
     }
 }

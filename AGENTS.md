@@ -19,6 +19,7 @@ These instructions are good defaults, not hard rules. The developer's preference
 | Actions pinned to a commit SHA, permissions declared, secrets only in steps | `.github/scripts/workflow-policy.test.cjs` |
 | `routes.example.json` sets every config field | `the_example_config_sets_every_field` in `crates/t3-wake/src/decide.rs` |
 | One wake per stop | `same_event_twice_gives_the_same_send_id`, `a_truncated_poll_is_reconciled_into_the_stop_and_question_it_dropped_once`, and the outbox tests in `store.rs` |
+| A retry keeps the original bundle even when the default bot takes over | `a_retry_keeps_the_original_bundle_even_after_fallback` in `store.rs` |
 | No `unsafe`, no `unwrap()` outside tests | `unsafe_code = "forbid"` and clippy `unwrap_used` under `-D warnings` |
 | PR evidence is uploaded to GitHub, never committed | CI Lint, "Reject repository-owned PR assets" |
 
