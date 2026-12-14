@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::clock::parse_iso_ms;
 use crate::decide::{
     Driver, Event, EventKind, InputKind, LAST_MESSAGE_CHARS, Outcome, PrState, PullRequest,
-    Snapshot,
+    RunSpan, Snapshot,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -641,7 +641,12 @@ fn read_snapshot(
     let mut page = read(MessageCursor::Newest)?;
     let mut snapshot = header_snapshot(&page);
     snapshot.facts.title = title_of(&page);
-    snapshot.facts.run_started_ms = run_time_ms(&page, run_id, "startedAt");
+    snapshot.facts.run = run_time_ms(&page, run_id, "startedAt")
+        .zip(run_time_ms(&page, run_id, "completedAt"))
+        .map(|(started_ms, completed_ms)| RunSpan {
+            started_ms,
+            completed_ms,
+        });
     let mut cursor = MessageCursor::Newest;
     let mut earlier = None;
     let mut report = None;
@@ -775,6 +780,7 @@ pub fn parse_pull_requests(list: &Value) -> Vec<PullRequest> {
                     _ => PrState::Unknown,
                 },
                 checks: None,
+                opened_ms: None,
                 closed_ms: None,
             })
         })
@@ -1157,8 +1163,12 @@ mod tests {
         ]}));
         let decision = |mut snapshot: Snapshot| {
             snapshot.facts.pull_requests.clone_from(&prs);
+            snapshot.facts.pull_requests[0].opened_ms = Some(1_500);
             snapshot.facts.pull_requests[0].closed_ms = Some(2_000);
-            snapshot.facts.run_started_ms = Some(1_000);
+            snapshot.facts.run = Some(RunSpan {
+                started_ms: 1_000,
+                completed_ms: 3_000,
+            });
             decide(&event, &snapshot, &routes)
         };
         let assistant = |id: &str, text: &str, cut: bool| json!({"type": "assistant_message", "runId": id, "text": text, "textTruncated": cut});

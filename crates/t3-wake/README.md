@@ -23,7 +23,7 @@ Every row that names a lead falls back to the default bot when the project has n
 
 More than 6 wakes for one thread in an hour become one notice. Later stops are held, only the latest per thread, and t3-wake sends it once the thread's hour window has room, unless a newer run has started or the question was answered by then. Held stops are kept in `state.json`, so a restart does not lose them.
 
-A parked completion skips the wake when the thread has at least one PR, all PRs are merged or closed, at least one of them closed after the run started (GitHub's `closedAt` against the run's `startedAt` in T3), and the complete final message has no question or blocker. A PR closed before the run started is an earlier run's result, so a reused thread's new report still wakes; so does a run whose start or PR closing times t3-wake cannot read. A `?` outside a URL, uppercase `NEEDS`, or `blocked` or `blocker` in any case keeps the wake. Missing, blank or truncated reports and failures still wake the bot. The skip log includes the PRs and the last 160 characters of the report.
+A parked completion skips the wake when the thread has at least one PR, all PRs are merged or closed, at least one of them was opened and closed within the run (GitHub's `createdAt` and `closedAt` between the run's `startedAt` and `completedAt` in T3), and the complete final message has no question or blocker. Neither T3 nor GitHub says which run a PR belongs to, so a PR opened before the run, or closed before or after it, cannot vouch for the report and the bot is woken. That includes an earlier run's PR merged during this run, so such a merge costs one extra wake. A run whose times t3-wake cannot read wakes too. A `?` outside a URL, uppercase `NEEDS`, or `blocked` or `blocker` in any case keeps the wake. Missing, blank or truncated reports and failures still wake the bot. The skip log includes the PRs and the last 160 characters of the report.
 
 After a failed poll or a `truncated` poll, t3-wake lists the threads whose latest run settled since the last clean tick, plus the questions still waiting, and decides each as if the feed had delivered it. A stop already sent is skipped. The log line is `reconcile since=… queued=… complete=…`.
 
@@ -33,7 +33,7 @@ A wake whose bot refuses it twice (`openmausbot send` exits non-zero; a timeout 
 
 A wake carries the facts a bot needs to act without reading the thread. A message that starts a new conversation opens with the line `/poteto-mode`, once, even when it bundles several wakes. The wake's own first line keeps the shape `[t3-wake] thread <id> run <n> <kind>/<outcome> in <project>: <title>`, then come:
 
-- each pull request of the thread, at most 3, open ones first: merged, closed, or open with its checks green, red, pending or none. T3 lists the thread's pull requests; `gh pr view` reads the state and checks of the open ones, and the closing time of each when none is open.
+- each pull request of the thread, at most 3, open ones first: merged, closed, or open with its checks green, red, pending or none. T3 lists the thread's pull requests; `gh pr view` reads the state and checks of the open ones, and the opening and closing times of each when none is open.
 - for a failed run, its error text, up to 600 characters.
 - for a question or approval, the question with its options, or the request text, up to 1,000 characters.
 - the stopped run's last message, up to 4,000 characters.

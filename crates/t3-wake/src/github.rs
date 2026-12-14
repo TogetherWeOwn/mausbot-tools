@@ -31,7 +31,7 @@ pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
                 "-R",
                 &pr.repository,
                 "--json",
-                "state,isDraft,statusCheckRollup,closedAt",
+                "state,isDraft,statusCheckRollup,createdAt,closedAt",
             ],
             left,
         )
@@ -39,10 +39,8 @@ pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
         match view {
             Ok(view) => {
                 (pr.state, pr.checks) = parse_view(&view);
-                pr.closed_ms = view
-                    .get("closedAt")
-                    .and_then(Value::as_str)
-                    .and_then(parse_iso_ms);
+                let time = |key: &str| view.get(key).and_then(Value::as_str).and_then(parse_iso_ms);
+                (pr.opened_ms, pr.closed_ms) = (time("createdAt"), time("closedAt"));
             }
             Err(why) => failed.push(format!("#{number}: {why}")),
         }
