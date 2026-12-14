@@ -1306,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_report_beyond_the_first_page_still_wakes_after_merge() {
+    fn a_report_beyond_the_first_page_wakes_once_when_the_merge_time_is_unknown() {
         let mcp = Mcp::new(fake_t3().url, "token".into());
         let mut state = State::default();
         for thread in ["full-report", "cut-report"] {
@@ -1317,9 +1317,13 @@ mod tests {
         }
         assert_eq!(
             queued(&state),
-            [(WakeKind::Parked, "cut-report", "bot-default")]
+            [
+                (WakeKind::Parked, "full-report", "bot-default"),
+                (WakeKind::Parked, "cut-report", "bot-default")
+            ]
         );
-        assert!(state.outbox[0].wake.text.contains("All changes merged…"));
+        assert!(state.outbox[0].wake.text.contains("> All changes merged\n"));
+        assert!(state.outbox[1].wake.text.contains("All changes merged…"));
     }
 
     #[test]

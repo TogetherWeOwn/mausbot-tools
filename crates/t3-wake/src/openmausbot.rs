@@ -10,6 +10,16 @@ pub enum Task<'a> {
     New { title: &'a str },
 }
 
+/// The owner's required first line for every conversation t3-wake starts.
+const FIRST_LINE: &str = "/poteto-mode";
+
+fn message(task: Task, text: &str) -> String {
+    match task {
+        Task::Existing(_) => text.to_owned(),
+        Task::New { .. } => format!("{FIRST_LINE}\n{text}"),
+    }
+}
+
 fn args<'a>(bot: &'a str, task: Task<'a>, send_id: &'a str, text: &'a str) -> Vec<&'a str> {
     let mut args = vec!["send", bot, "--task"];
     match task {
@@ -34,9 +44,10 @@ fn conversation_id(stdout: &str) -> Result<String, String> {
 /// One message through the CLI, returning the id of the conversation it landed in. A repeated
 /// `--send-id` is a no-op there, and returns the same conversation.
 pub fn send(bot: &str, task: Task, send_id: &str, text: &str) -> Result<String, String> {
+    let text = message(task, text);
     let stdout = cli::run(
         "openmausbot",
-        &args(bot, task, send_id, text),
+        &args(bot, task, send_id, &text),
         Duration::from_secs(60),
     )?;
     conversation_id(&stdout)
@@ -81,6 +92,18 @@ mod tests {
             ]
         );
         assert!(!existing.contains(&"current") && !new.contains(&"current"));
+    }
+
+    #[test]
+    fn only_a_new_conversation_starts_with_the_owners_first_line() {
+        assert_eq!(
+            message(Task::New { title: "T3: x" }, "[t3-wake] a\n[t3-wake] b"),
+            "/poteto-mode\n[t3-wake] a\n[t3-wake] b"
+        );
+        assert_eq!(
+            message(Task::Existing("conv-1"), "[t3-wake] a"),
+            "[t3-wake] a"
+        );
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub struct Facts {
     pub error: Option<String>,
     pub request: Option<String>,
     pub pull_requests: Vec<PullRequest>,
+    /// When the stopped run started. A PR closed before then is an earlier run's result.
+    pub run_started_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +73,7 @@ pub struct PullRequest {
     pub number: u64,
     pub state: PrState,
     pub checks: Option<Checks>,
+    pub closed_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +306,12 @@ fn merged_no_question(facts: &Facts) -> bool {
             .pull_requests
             .iter()
             .all(|pr| matches!(pr.state, PrState::Merged | PrState::Closed))
+        && facts.run_started_ms.is_some_and(|started| {
+            facts
+                .pull_requests
+                .iter()
+                .any(|pr| pr.closed_ms.is_some_and(|closed| closed > started))
+        })
         && facts
             .last_message
             .as_deref()
@@ -1048,9 +1057,11 @@ mod tests {
         assert!(!no_default.fall_back(&mut lead));
     }
 
+    /// The run starts at 1,000 and its closed PRs close at 2,000.
     fn with_prs(states: &[PrState], last: &str) -> Snapshot {
         let mut snapshot = parked();
         snapshot.facts.last_message = Some(last.into());
+        snapshot.facts.run_started_ms = Some(1_000);
         snapshot.facts.pull_requests = states
             .iter()
             .enumerate()
@@ -1059,6 +1070,7 @@ mod tests {
                 number: 100 + i as u64,
                 state: *state,
                 checks: None,
+                closed_ms: matches!(state, PrState::Merged | PrState::Closed).then_some(2_000),
             })
             .collect();
         snapshot
@@ -1075,6 +1087,34 @@ mod tests {
             Decision::Skip(Skip::MergedNoQuestion)
         );
         wake_of(decide(&settled(Outcome::Failed), &done, &routes()));
+    }
+
+    #[test]
+    fn a_new_report_in_a_thread_whose_prs_closed_in_earlier_runs_still_wakes() {
+        let completed = settled(Outcome::Completed);
+        let thread = |closed_ms: [Option<i64>; 2], run_started_ms: Option<i64>| {
+            let mut snapshot = with_prs(&[PrState::Merged, PrState::Closed], "Report ready.");
+            for (pr, at) in snapshot.facts.pull_requests.iter_mut().zip(closed_ms) {
+                pr.closed_ms = at;
+            }
+            snapshot.facts.run_started_ms = run_started_ms;
+            snapshot
+        };
+        for snapshot in [
+            thread([Some(500), Some(900)], Some(1_000)),
+            thread([Some(500), None], Some(1_000)),
+            thread([Some(2_000), Some(2_000)], None),
+        ] {
+            wake_of(decide(&completed, &snapshot, &routes()));
+        }
+        assert_eq!(
+            decide(
+                &completed,
+                &thread([Some(500), Some(2_000)], Some(1_000)),
+                &routes()
+            ),
+            Decision::Skip(Skip::MergedNoQuestion)
+        );
     }
 
     #[test]
@@ -1356,12 +1396,14 @@ mod tests {
                     number: 5,
                     state: PrState::Open,
                     checks: Some(Checks::Red),
+                    closed_ms: None,
                 },
                 PullRequest {
                     repository: "org/repo".into(),
                     number: 4,
                     state: PrState::Merged,
                     checks: None,
+                    closed_ms: None,
                 },
             ],
             ..Facts::default()
