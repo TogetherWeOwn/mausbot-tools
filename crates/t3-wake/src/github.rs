@@ -3,24 +3,27 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::cli;
+use crate::clock::parse_iso_ms;
 use crate::decide::{Checks, PrState, PullRequest};
 
 const BUDGET: Duration = Duration::from_secs(8);
+/// Unit tests never reach GitHub.
+const GH: &str = if cfg!(test) { "gh-not-in-tests" } else { "gh" };
 
 pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
     let deadline = Instant::now() + BUDGET;
     let mut failed = Vec::new();
-    for pr in prs
-        .iter_mut()
-        .filter(|pr| !matches!(pr.state, PrState::Merged | PrState::Closed))
-    {
+    // With every PR closed, closing times tell this run's merge from an earlier one.
+    let closed = |pr: &PullRequest| matches!(pr.state, PrState::Merged | PrState::Closed);
+    let all_closed = prs.iter().all(closed);
+    for pr in prs.iter_mut().filter(|pr| all_closed || !closed(pr)) {
         let left = deadline.saturating_duration_since(Instant::now());
         if !valid_repository(&pr.repository) || left.is_zero() {
             continue;
         }
         let number = pr.number.to_string();
         let view = cli::run(
-            "gh",
+            GH,
             &[
                 "pr",
                 "view",
@@ -28,13 +31,17 @@ pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
                 "-R",
                 &pr.repository,
                 "--json",
-                "state,isDraft,statusCheckRollup",
+                "state,isDraft,statusCheckRollup,createdAt,closedAt",
             ],
             left,
         )
         .and_then(|stdout| serde_json::from_str::<Value>(&stdout).map_err(|e| format!("gh: {e}")));
         match view {
-            Ok(view) => (pr.state, pr.checks) = parse_view(&view),
+            Ok(view) => {
+                (pr.state, pr.checks) = parse_view(&view);
+                let time = |key: &str| view.get(key).and_then(Value::as_str).and_then(parse_iso_ms);
+                (pr.opened_ms, pr.closed_ms) = (time("createdAt"), time("closedAt"));
+            }
             Err(why) => failed.push(format!("#{number}: {why}")),
         }
     }
