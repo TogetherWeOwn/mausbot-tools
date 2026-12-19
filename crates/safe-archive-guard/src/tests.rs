@@ -85,6 +85,65 @@ fn active_worktrees_protect_parents_and_children_even_through_aliases() {
 }
 
 #[test]
+fn all_lifecycle_timestamps_must_be_valid_before_a_worktree_can_be_idle() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("project");
+    fs::create_dir(&target).unwrap();
+    settle(&target);
+    let path = dir.path().join("statev2.sqlite");
+    let db = fixture(&path);
+    let check = |[archived, deleted, settled]: [Option<&str>; 3]| {
+        db.execute_batch("DELETE FROM orchestration_v2_projection_threads")
+            .unwrap();
+        let payload = json!({"worktreePath": target, "settledAt": settled});
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES('t','p',?,?,?)",
+            (payload.to_string(), deleted, archived),
+        )
+        .unwrap();
+        verify(&path, &target, |_| Ok(Default::default()))
+    };
+
+    let overlap = Err("active_t3_worktree_overlap");
+    let invalid = Err("state_probe_unavailable");
+    let valid = Some("2024-02-29T23:59:59.000Z");
+    assert_eq!(check([None; 3]), overlap);
+    for (column, bad) in ["0", "12:34", "2026-02-31T23:59:59.000Z"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut times = [None; 3];
+        times[column] = Some(bad);
+        assert_eq!(check(times), invalid, "{bad}");
+        times[column] = valid;
+        assert_eq!(check(times), Ok(()));
+
+        // A valid marker must never hide a malformed one in the same row.
+        let mut mixed = [valid; 3];
+        for malformed in [
+            "2025-02-29T12:34:56Z",
+            "2024-02-29T12:34:56",
+            "2024-02-29T24:00:00Z",
+            "2024-02-29 12:34:56Z",
+            "2024-02-29T12:34:60Z",
+            "2024-02-29T12:34:56Zjunk",
+        ] {
+            mixed[column] = Some(malformed);
+            assert_eq!(check(mixed), invalid, "{mixed:?}");
+        }
+    }
+    assert_eq!(
+        check([None, Some("2024-03-01T00:30:00+01:00"), None]),
+        Ok(())
+    );
+    assert_eq!(check([valid; 3]), Ok(()));
+    db.execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES('t','running')")
+        .unwrap();
+    assert_eq!(check([valid; 3]), overlap);
+    assert_eq!(check([valid, valid, Some("0")]), invalid);
+}
+
+#[test]
 fn missing_or_partial_state_never_means_idle() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("idle");

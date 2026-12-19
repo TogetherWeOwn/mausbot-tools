@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use chrono::DateTime;
 use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -22,17 +23,33 @@ const THREADS: &str = "
         WHERE status IS NULL OR status NOT IN
             ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
     )
-    SELECT t.payload_json, p.workspace_root, live.busy IS NOT NULL
+    SELECT t.payload_json, p.workspace_root, live.busy IS NOT NULL, t.archived_at, t.deleted_at
     FROM orchestration_v2_projection_threads AS t
     FULL JOIN live ON live.thread_id = t.thread_id
-    LEFT JOIN projection_projects AS p ON p.project_id = t.project_id
-    WHERE live.busy IS NOT NULL OR (datetime(t.deleted_at) IS NULL AND datetime(t.archived_at) IS NULL)";
+    LEFT JOIN projection_projects AS p ON p.project_id = t.project_id";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Thread {
     worktree_path: serde_json::Value,
     settled_at: Option<String>,
+}
+
+// SQLite accepts partial times and normalizes impossible dates. Check every
+// marker before letting any one of them remove a workspace from consideration.
+fn inactive(busy: bool, markers: [Option<String>; 3]) -> Check<bool> {
+    for stamp in markers.iter().flatten() {
+        let time = DateTime::parse_from_rfc3339(stamp).map_err(|_| INVALID)?;
+        // T3 uses a literal T and ordinary seconds. Chrono also accepts a
+        // space separator and represents second 60 with excess nanoseconds.
+        if !stamp.is_ascii()
+            || stamp.as_bytes().get(10) != Some(&b'T')
+            || time.timestamp_subsec_nanos() >= 1_000_000_000
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok(!busy && markers.iter().any(Option::is_some))
 }
 
 pub struct State {
@@ -103,18 +120,9 @@ impl State {
             let payload: String = row.get(0).map_err(|_| INVALID)?;
             let thread: Thread = serde_json::from_str(&payload).map_err(|_| INVALID)?;
             let busy: bool = row.get(2).map_err(|_| INVALID)?;
-            if !busy && let Some(time) = thread.settled_at {
-                let valid: bool = self
-                    .db
-                    .query_row(
-                        "SELECT ?1 GLOB '????-??-??T??:??:??*' AND datetime(?1) IS NOT NULL",
-                        [time],
-                        |r| r.get(0),
-                    )
-                    .map_err(|_| INVALID)?;
-                if !valid {
-                    return Err(INVALID);
-                }
+            let archived = row.get(3).map_err(|_| INVALID)?;
+            let deleted = row.get(4).map_err(|_| INVALID)?;
+            if inactive(busy, [archived, deleted, thread.settled_at])? {
                 continue;
             }
             let path = match thread.worktree_path {
