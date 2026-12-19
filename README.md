@@ -2,6 +2,7 @@
 
 Small internal operations tools, one Rust crate per tool. Each tool is deterministic: it reacts to events with plain code and makes no model calls.
 
+- [**safe-archive-guard**](./crates/safe-archive-guard/README.md) checks whether a local path is idle before archival or deletion.
 - **t3-wake**: a daemon that wakes a bot when a T3 Code thread stops.
 
 ## Documentation

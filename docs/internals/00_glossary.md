@@ -1,6 +1,7 @@
 # Glossary
 
 - **Thread**: a T3 Code conversation. It is the unit `t3-wake` watches.
+- **Worktree**: a separate checkout where a T3 Code thread can work. A thread without one uses its project root.
 - **Stop**: the moment a thread ends its current turn and waits. A stop is what triggers a wake.
 - **Route**: an entry in `routes.json` that maps a T3 project to the bot that hears about its threads' stops. A `default` bot covers projects with no entry.
 - **Bot**: the automated agent that a route wakes.
