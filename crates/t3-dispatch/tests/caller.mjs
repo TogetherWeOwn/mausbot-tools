@@ -8,7 +8,8 @@ import { dispatcher } from "../caller.mjs";
 const dir = mkdtempSync(join(tmpdir(), "dispatch-"));
 const client = dispatcher(process.argv[2], dir);
 const write = (name, data) => writeFileSync(join(dir, name), data);
-const registry = () => JSON.parse(readFileSync(join(dir, "registry.json")));
+const registryBytes = () => readFileSync(join(dir, "registry.json"));
+const registry = () => JSON.parse(registryBytes());
 const neon = { instanceId: "provider-a", model: "neon", options: { reasoningEffort: "xhigh" } };
 const astra = { instanceId: "provider-b", model: "astra", options: { reasoningEffort: "high" } };
 const policy = (extra = {}) => write("policy.json", JSON.stringify({
@@ -41,10 +42,10 @@ const server = createServer(async (req, res) => {
 
 async function refuse(operation, args, reason) {
   const count = calls.length;
-  const before = registry();
+  const before = registryBytes();
   await assert.rejects(operation(args), reason);
   assert.equal(calls.length, count);
-  assert.deepEqual(registry(), before);
+  assert.deepEqual(registryBytes(), before);
 }
 
 try {
@@ -65,6 +66,22 @@ try {
   assert.equal((await client.launch(launch)).revision, 1);
   assert.deepEqual(calls, [{ name: "t3_thread_launch", args: launch }]);
   assert.deepEqual(registry()[threadId].modelSelection, neon);
+
+  // Build raw members because JSON.stringify on an object would collapse duplicate keys.
+  const locked = JSON.stringify(registry()[threadId]);
+  const unlocked = JSON.stringify({ ...registry()[threadId], locked: false });
+  for (const [first, second] of [[locked, unlocked], [unlocked, locked], [locked, locked], [unlocked, unlocked]]) {
+    write("registry.json", `{"thread-a":${first},"thread-a":${second}}`);
+    await refuse(client.launch, launch, /invalid .*registry/);
+    await refuse(client.configure, change, /invalid .*registry/);
+    for (const operation of [client.send, client.followUp, client.recover]) {
+      await refuse(operation, { ...send, modelSelection: neon }, /invalid .*registry/);
+    }
+  }
+  write("registry.json", `{"thread-a":${locked},"thread-b":${unlocked}}`);
+  await client.send({ ...send, modelSelection: neon });
+  assert.deepEqual(calls.at(-1), { name: "t3_thread_send", args: { threadId, message: "test" } });
+  console.log("Duplicate thread keys refused on all five paths with zero calls and identical bytes; unique keys passed");
 
   for (const operation of [client.send, client.followUp, client.recover, client.configure]) {
     const args = operation === client.configure ? change : send;

@@ -8,20 +8,48 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
-use serde::de::DeserializeOwned;
+use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, MapAccess, Visitor};
 use serde_json::{Value, json};
 
 use mcp::{Mcp, verify_selection};
 use policy::{Call, Policy, Record, Result, present};
 
-type Registry = BTreeMap<String, Record>;
+struct Registry(BTreeMap<String, Record>);
+
+impl<'de> Deserialize<'de> for Registry {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        // A derived map would silently let the last record replace a lock.
+        struct Threads;
+        impl<'de> Visitor<'de> for Threads {
+            type Value = Registry;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one record per thread")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Registry, M::Error> {
+                let mut records = BTreeMap::new();
+                while let Some((thread, record)) = map.next_entry()? {
+                    if records.insert(thread, record).is_some() {
+                        return Err(M::Error::custom("duplicate thread key"));
+                    }
+                }
+                Ok(Registry(records))
+            }
+        }
+        decoder.deserialize_map(Threads)
+    }
+}
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let data = fs::read(path).map_err(|_| "missing policy or registry")?;
     serde_json::from_slice(&data).map_err(|_| "invalid policy or registry")
 }
 
-fn save(dir: &Path, records: &Registry) -> Result<()> {
+fn save(dir: &Path, records: &BTreeMap<String, Record>) -> Result<()> {
     let temp = dir.join("registry.tmp");
     let write = || -> io::Result<()> {
         let mut file = File::create(&temp)?;
@@ -53,7 +81,7 @@ fn dispatch(dir: &Path, call: Call) -> Result<Value> {
     guard.lock().map_err(|_| "cannot lock registry")?;
     let policy: Policy = read(&dir.join("policy.json"))?;
     policy.fresh(now()?)?;
-    let mut records: Registry = read(&dir.join("registry.json"))?;
+    let Registry(mut records) = read(&dir.join("registry.json"))?;
     let params = json!(call);
     let (result, revision) = match call {
         Call::Launch {
