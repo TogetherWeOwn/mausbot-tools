@@ -41,7 +41,9 @@ Keep the current `default` if it already names the right bot. Keep explicit proj
 }
 ```
 
-Use IDs for ignored projects, never names or patterns. The list defaults to empty. Without `escalation`, an allow-listed driver still takes priority, and a missing `approval` still uses `default`. Ordinary delivery retains the old fallback after two explicit refusals. An approval delivery failure never falls back to another bot. New failed and cap wakes still get bounded follow-up. If they need escalation, a missing destination leaves a visible unresolved record.
+Use IDs for ignored projects, never names or patterns. Pending and held wakes use the latest routes before their first send. A delivery that may already have reached a bot keeps its original destination and send ID on replay. If an older queued stop cannot be matched to a project or a route is missing, check the private state file for `Unresolved`.
+
+The ignore list defaults to empty. Without `escalation`, an allow-listed driver still takes priority, and a missing `approval` still uses `default`. Ordinary delivery retains the old fallback after two explicit refusals. An approval delivery failure never falls back to another bot. New failed and cap wakes still get bounded follow-up. If they need escalation, a missing destination leaves a visible unresolved record.
 
 ## Recovery
 

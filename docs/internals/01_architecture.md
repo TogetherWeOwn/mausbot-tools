@@ -24,7 +24,7 @@ T3 retains events for a limited time and goes offline during updates. After a ga
 
 A timeout leaves delivery uncertain. Escalation reports the blocker without replaying the work on a second bot. Reminders and escalation have distinct, repeatable send IDs and never enter the hourly cap or start their own follow-ups. A cap notice retains the stop ID so replay cannot also deliver a held copy. Historical action measurements do not authorize new sends.
 
-The saved cursor covers every due bundle before the first send. Each checkpoint must preserve all remaining bundles, including those whose send has yet to start.
+The saved cursor covers every due bundle before the first send. Each checkpoint must preserve all remaining wakes. Only the batch about to be sent gets its delivery ID. After a restart, an attempted batch must keep its destination and ID because it may already have arrived. Unsent wakes use the current routes before grouping.
 
 ## Trust boundaries
 

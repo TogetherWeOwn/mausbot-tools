@@ -184,11 +184,24 @@ impl Routes {
         by_name.or_else(by_id).map(|(_, bot)| bot.as_str())
     }
 
-    pub fn route(&self, project_id: &str, driver: Option<&Driver>) -> Option<(&str, Via)> {
+    fn route(&self, project_id: &str, driver: Option<&Driver>) -> Option<(&str, Via)> {
+        let driver_bot = driver.and_then(|d| self.bot_of(d));
+        self.destination(
+            project_id,
+            driver_bot,
+            driver.is_some() && driver_bot.is_none(),
+        )
+    }
+
+    fn destination<'a>(
+        &'a self,
+        project_id: &str,
+        driver_bot: Option<&'a str>,
+        unknown_driver: bool,
+    ) -> Option<(&'a str, Via)> {
         if self.ignore_projects.contains(project_id) {
             return None;
         }
-        let driver_bot = driver.and_then(|d| self.bot_of(d));
         let lead = self.projects.get(project_id);
         let target = lead.map(|p| p.bot.as_str()).or(self.default.as_deref());
         // Project routing still accepts a conversation belonging to the chosen bot.
@@ -197,7 +210,7 @@ impl Routes {
             return Some((bot, Via::Driver));
         }
         let bot = target?;
-        let via = if driver.is_some() && driver_bot.is_none() {
+        let via = if unknown_driver {
             Via::UnknownDriver
         } else if lead.is_some() {
             Via::Lead
@@ -205,6 +218,37 @@ impl Routes {
             Via::Default
         };
         Some((bot, via))
+    }
+
+    /// Recheck a pending stop using the original driver's resolved ID. A changed
+    /// allow-list must never transfer its conversation to a different bot.
+    pub fn refresh(&self, wake: &mut Wake) -> Result<(), Skip> {
+        let (bot, via) = if wake.kind == WakeKind::Approval {
+            (self.approver().ok_or(Skip::NoRoute(wake.kind))?, None)
+        } else {
+            if self.ignore_projects.contains(&wake.project_id) {
+                return Err(Skip::IgnoredProject);
+            }
+            let driver = (wake.via == Some(Via::Driver)
+                && self.bots.values().any(|b| b == &wake.bot))
+            .then_some(wake.bot.as_str());
+            let (bot, via) = self
+                .destination(
+                    &wake.project_id,
+                    driver,
+                    wake.via == Some(Via::UnknownDriver),
+                )
+                .ok_or(Skip::NoRoute(wake.kind))?;
+            (bot, Some(via))
+        };
+        if via != Some(Via::Driver) || self.fresh_for(bot) {
+            wake.conversation = None;
+        }
+        if wake.bot != bot {
+            wake.bot = bot.to_owned();
+        }
+        wake.via = via;
+        Ok(())
     }
 
     pub fn fall_back(&self, wake: &mut Wake) -> bool {
@@ -1706,6 +1750,35 @@ mod tests {
             owner(route("Draws key", "one")),
             "aws is matched as a word, not inside draws"
         );
+    }
+
+    #[test]
+    fn only_a_still_authorized_driver_keeps_its_conversation() {
+        let mut routes = routes();
+        routes.escalation = Some("bot-alert".into());
+        routes.projects.get_mut(PROJECT).unwrap().bot = "bot-b".into();
+        let mut wake = wake_of(decide(
+            &settled(Outcome::Failed),
+            &driven_by("worker-b"),
+            &routes,
+        ));
+        wake.conversation = Some("conv-driver".into());
+        routes.refresh(&mut wake).unwrap();
+        assert_eq!(wake.conversation.as_deref(), Some("conv-driver"));
+        let mut fresh = wake.clone();
+        routes.fresh.push("bot-b".into());
+        routes.refresh(&mut fresh).unwrap();
+        assert!(fresh.conversation.is_none());
+        routes.fresh.clear();
+        routes.bots.clear();
+        routes.refresh(&mut wake).unwrap();
+        assert_eq!(
+            (wake.bot.as_str(), wake.via, wake.conversation.as_deref()),
+            ("bot-b", Some(Via::Lead), None)
+        );
+        routes.projects.get_mut(PROJECT).unwrap().bot = "bot-next".into();
+        routes.refresh(&mut wake).unwrap();
+        assert_eq!(wake.bot, "bot-next");
     }
 
     #[test]

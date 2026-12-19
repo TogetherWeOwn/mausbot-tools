@@ -172,7 +172,11 @@ fn run() -> Result<(), String> {
             // A paused bot cannot consume even a wake still waiting for its bundle.
             for queued in std::mem::take(&mut state.outbox) {
                 if bots.unavailable(&queued.wake.bot) {
-                    delivery_failed(&mut state, &queued, "destination unavailable");
+                    delivery_failed(
+                        &mut state,
+                        &queued,
+                        Phase::Escalate("destination unavailable".into()),
+                    );
                 } else {
                     state.queue(queued);
                 }
@@ -634,36 +638,43 @@ fn flush_outbox(
     state: &mut State,
     send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
 ) {
-    // Older outboxes predate project IDs. Resolve those entries before applying new exclusions.
     for mut q in std::mem::take(&mut state.outbox) {
-        if q.wake.kind != WakeKind::Approval
-            && q.wake.project_id.is_empty()
-            && !routes.ignore_projects.is_empty()
-        {
+        // A checkpoint can precede a successful send. Replay that exact destination and ID.
+        if q.sent_as.is_some() || q.attempts > 0 {
+            q.sent_as.get_or_insert_with(|| q.wake.send_id.clone());
+            state.queue(q);
+            continue;
+        }
+        if q.wake.kind != WakeKind::Approval && q.wake.project_id.is_empty() {
             let Some(project) = mcp
                 .thread_state(&q.wake.thread_id)
                 .ok()
                 .and_then(|t| t.project_id)
+                .filter(|id| !id.is_empty())
             else {
-                delivery_failed(state, &q, "unknown legacy project");
+                delivery_failed(
+                    state,
+                    &q,
+                    Phase::Unresolved("unknown legacy project".into()),
+                );
                 continue;
             };
             q.wake.project_id = project;
         }
-        if q.wake.kind != WakeKind::Approval && routes.ignore_projects.contains(&q.wake.project_id)
-        {
-            log!(
+        match routes.refresh(&mut q.wake) {
+            Ok(()) => state.queue(q),
+            Err(Skip::IgnoredProject) => log!(
                 "skip ignored project thread={} bot={}",
                 q.wake.thread_id,
                 q.wake.bot
-            );
-            continue;
+            ),
+            Err(_) => delivery_failed(state, &q, Phase::Unresolved("no current route".into())),
         }
-        state.queue(q);
     }
-    let mut due = state.take_due(now_ms(), routes);
-    // The cursor already covers every batch. Keep them all on disk at every send boundary.
-    for batch in &mut due {
+    let due = state.take_due(now_ms(), routes);
+    // Keep every batch on disk, but only mark the one about to cross the send boundary.
+    state.outbox.extend(due.iter().flatten().cloned());
+    for batch in due {
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
             let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
             match ids.as_slice() {
@@ -671,16 +682,18 @@ fn flush_outbox(
                 _ => bundle_send_id(&ids),
             }
         });
-        for queued in batch {
-            queued.sent_as = Some(send_id.clone());
-            state.outbox.push(queued.clone());
+        for q in &mut state.outbox {
+            if batch
+                .iter()
+                .any(|member| member.wake.send_id == q.wake.send_id)
+            {
+                q.sent_as = Some(send_id.clone());
+            }
         }
-    }
-    for batch in due {
-        let send_id = batch[0].sent_as.clone().expect("assigned before flush");
         let texts: Vec<&str> = batch.iter().map(|q| q.wake.text.as_str()).collect();
         let text = bundle_text(&texts);
-        let first = batch[0].wake.clone();
+        let first = &batch[0].wake;
+        let fresh = first.conversation.is_none() && routes.fresh_for(&first.bot);
         if !config.dry_run
             && let Err(why) = state.save(&config.state_path, now_ms())
         {
@@ -696,7 +709,7 @@ fn flush_outbox(
                 &first.bot,
                 &first.thread_id,
                 first.conversation.as_deref(),
-                routes.fresh_for(&first.bot),
+                fresh,
             );
             log!(
                 "dry-run would send bot={} id={send_id} wakes={} {}",
@@ -708,7 +721,7 @@ fn flush_outbox(
         }
         let sent = deliver(
             state,
-            routes.fresh_for(&first.bot),
+            fresh,
             &first.bot,
             &first.thread_id,
             first.conversation.as_deref(),
@@ -738,10 +751,12 @@ fn flush_outbox(
             }
             Err(why) => {
                 log!("send bot={} wakes={} failed: {why}", first.bot, batch.len());
+                let original_bot = first.bot.clone();
                 for mut queued in batch {
+                    queued.sent_as = Some(send_id.clone());
                     queued.attempts += 1;
                     if routes.escalation.is_some() || queued.wake.kind == WakeKind::Approval {
-                        delivery_failed(state, &queued, "delivery failed");
+                        delivery_failed(state, &queued, Phase::Escalate("delivery failed".into()));
                         continue;
                     }
                     if queued.attempts >= FALLBACK_AFTER
@@ -750,13 +765,17 @@ fn flush_outbox(
                     {
                         log!(
                             "send bot={} refused thread={}, sending to the default bot instead",
-                            first.bot,
+                            original_bot,
                             queued.wake.thread_id
                         );
                         queued.attempts = 0;
                     }
                     if queued.attempts >= MAX_ATTEMPTS {
-                        delivery_failed(state, &queued, "delivery exhausted");
+                        delivery_failed(
+                            state,
+                            &queued,
+                            Phase::Unresolved("delivery exhausted".into()),
+                        );
                     } else {
                         state.queue(queued);
                     }
@@ -773,8 +792,8 @@ fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
         return;
     }
     let now = now_ms();
-    for held in state.take_due_held(now - HOUR_MS) {
-        let wake = &held.wake;
+    for mut held in state.take_due_held(now - HOUR_MS) {
+        let wake = &mut held.wake;
         let kind = wake.kind.as_str();
         if wake.kind != WakeKind::Approval && routes.ignore_projects.contains(&wake.project_id) {
             log!(
@@ -794,7 +813,7 @@ fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
                     attempts: 0,
                     sent_as: None,
                 },
-                "held wake expired",
+                Phase::Unresolved("held wake expired".into()),
             );
             continue;
         }
@@ -809,6 +828,11 @@ fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
                 continue;
             }
         };
+        if wake.project_id.is_empty()
+            && let Some(project) = thread.project_id
+        {
+            wake.project_id = project;
+        }
         let stands = match wake.request_id.as_deref() {
             Some(card) if decide::is_card_request(card) => match mcp.waiting_cards(&wake.thread_id)
             {
@@ -869,26 +893,37 @@ fn give_up_or_retry(
     true
 }
 
-fn delivery_failed(state: &mut State, queued: &Queued, reason: &str) {
+fn delivery_failed(state: &mut State, queued: &Queued, phase: Phase) {
     let now = now_ms();
+    let phase = match phase {
+        Phase::Escalate(reason)
+            if queued.wake.kind == WakeKind::Approval
+                || queued.wake.project_id.is_empty()
+                || now - queued.event_ms > MAX_OVERDUE_MS =>
+        {
+            Phase::Unresolved(reason)
+        }
+        other => other,
+    };
     log!(
-        "delivery failed kind={} thread={} bot={} reason={reason}",
+        "delivery failed kind={} thread={} bot={} reason={phase:?}",
         queued.wake.kind.as_str(),
         queued.wake.thread_id,
         queued.wake.bot
     );
     state.count_today(now).send_failed += 1;
-    state.add_wake(record(queued, now, Some(reason)));
+    state.add_wake(record(queued, now, Some(phase)));
 }
 
-fn record(queued: &Queued, sent_ms: i64, failure: Option<&str>) -> WakeRecord {
+fn record(queued: &Queued, sent_ms: i64, failure: Option<Phase>) -> WakeRecord {
     let Queued {
         wake,
         notice,
         event_ms,
         ..
     } = queued;
-    let recovery = (failure.is_some()
+    let undelivered = failure.is_some();
+    let recovery = (undelivered
         || (wake.kind != WakeKind::Approval && (*notice || wake.kind == WakeKind::Failed)))
         .then(|| Recovery {
             project_id: wake.project_id.clone(),
@@ -896,17 +931,7 @@ fn record(queued: &Queued, sent_ms: i64, failure: Option<&str>) -> WakeRecord {
             conversation: wake.conversation.clone(),
             retries: 0,
             next_ms: sent_ms + FOLLOWUP_MS,
-            phase: match failure {
-                Some(why)
-                    if wake.kind == WakeKind::Approval
-                        || wake.project_id.is_empty()
-                        || sent_ms - event_ms > MAX_OVERDUE_MS =>
-                {
-                    Phase::Unresolved(why.into())
-                }
-                Some(why) => Phase::Escalate(why.into()),
-                None => Phase::Waiting,
-            },
+            phase: failure.unwrap_or(Phase::Waiting),
         });
     WakeRecord {
         send_id: wake.send_id.clone(),
@@ -921,8 +946,8 @@ fn record(queued: &Queued, sent_ms: i64, failure: Option<&str>) -> WakeRecord {
         event_ms: *event_ms,
         sent_ms,
         notice: *notice,
-        acted: failure.map(|_| false),
-        undelivered: failure.is_some(),
+        acted: undelivered.then_some(false),
+        undelivered,
         recovery,
     }
 }
@@ -1716,6 +1741,206 @@ mod tests {
         }
     }
 
+    fn pending(thread: &str, project: Option<&str>) -> Queued {
+        // Old state has neither a project ID nor an attempt marker.
+        let mut wake = json!({
+            "kind":"Failed", "thread_id":thread, "run_id":RUN, "via":"Driver",
+            "bot":"bot-driver", "conversation":"conv-old", "send_id":format!("stop-{thread}"), "text":"stop"
+        });
+        if let Some(id) = project {
+            wake["project_id"] = json!(id);
+        }
+        serde_json::from_value(
+            json!({"event_ms":now_ms()-store::BUNDLE_MS, "notice":false, "wake":wake}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restart_routes_before_grouping_and_only_freezes_the_batch_being_sent() {
+        let config = scratch("batch");
+        let routes = Routes {
+            escalation: Some("bot-alert".into()),
+            approval: Some("bot-approval".into()),
+            ignore_projects: HashSet::from(["ignore".into()]),
+            bots: HashMap::from([("driver".into(), "bot-driver".into())]),
+            ..routes()
+        };
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let mut state = State::default();
+        for (thread, project) in [
+            ("legacy", None),
+            ("current", Some("other")),
+            ("ignored", Some("ignore")),
+        ] {
+            state.queue(pending(thread, project));
+        }
+        let mut approval = pending("approval", Some("ignore"));
+        approval.wake.kind = WakeKind::Approval;
+        approval.wake.run_id = None;
+        approval.wake.request_id = Some("request".into());
+        state.queue(approval);
+        let mut legacy_attempt = pending("attempted", None);
+        legacy_attempt.attempts = 1;
+        state.queue(legacy_attempt);
+        let mut attempted = pending("one", Some("p-1"));
+        attempted.sent_as = Some("stable-batch".into());
+        let mut second = pending("two", Some("other"));
+        second.sent_as = attempted.sent_as.clone();
+        state.outbox.extend([attempted, second]);
+        state.checkpoint(&config.state_path).unwrap();
+        let mut state = State::load(&config.state_path).unwrap();
+        let at_first = std::cell::OnceCell::new();
+        let calls = std::cell::RefCell::new(Vec::new());
+        flush_outbox(&config, &mcp, &routes, &mut state, |bot, task, id, _| {
+            at_first.get_or_init(|| State::load(&config.state_path).unwrap());
+            if id == "stable-batch" || id == "stop-attempted" {
+                assert_eq!(task, Task::Existing("conv-old"));
+            } else {
+                assert!(matches!(task, Task::New { .. }));
+            }
+            calls.borrow_mut().push((bot.to_owned(), id.to_owned()));
+            Ok("conv-new".into())
+        });
+        assert_eq!(
+            calls.into_inner(),
+            [
+                ("bot-lead".into(), "stop-legacy".into()),
+                ("bot-default".into(), "stop-current".into()),
+                ("bot-approval".into(), "stop-approval".into()),
+                ("bot-driver".into(), "stop-attempted".into()),
+                ("bot-driver".into(), "stable-batch".into()),
+            ]
+        );
+        assert_eq!(state.wakes.len(), 6);
+        assert!(state.outbox.is_empty());
+        let mut restart = at_first.into_inner().unwrap();
+        let mut changed = routes;
+        changed.projects.clear();
+        changed.default = Some("bot-next".into());
+        changed.fresh.push("bot-driver".into());
+        flush_outbox(&config, &mcp, &changed, &mut restart, |bot, task, id, _| {
+            assert_eq!(
+                bot,
+                match id {
+                    "stop-legacy" => "bot-lead",
+                    "stop-current" => "bot-next",
+                    "stop-approval" => "bot-approval",
+                    "stable-batch" | "stop-attempted" => {
+                        assert_eq!(task, Task::Existing("conv-old"));
+                        "bot-driver"
+                    }
+                    _ => panic!("changed send ID"),
+                }
+            );
+            Ok("conv-new".into())
+        });
+        assert_eq!(restart.wakes.len(), 6);
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn held_work_uses_the_current_route_and_skips_ignored_projects() {
+        let config = scratch("held-route");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        for project in [None, Some("p-1")] {
+            for ignore in [false, true] {
+                let mut routes = Routes {
+                    escalation: Some("bot-alert".into()),
+                    ..routes()
+                };
+                if ignore {
+                    routes.ignore_projects.insert("p-1".into());
+                }
+                let mut state = State::default();
+                let q = pending("t-1", project);
+                state.hold(q.wake, q.event_ms);
+                flush_held(&config, &mcp, &routes, &mut state);
+                flush_outbox(&config, &mcp, &routes, &mut state, |bot, task, _, _| {
+                    assert_eq!(bot, "bot-lead");
+                    assert!(matches!(task, Task::New { .. }));
+                    Ok("conv-lead".into())
+                });
+                assert_eq!(state.wakes.len(), usize::from(!ignore));
+                assert!(state.held.is_empty() && state.outbox.is_empty());
+            }
+        }
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn paused_destination_after_restart_escalates_without_waiting_for_a_retry() {
+        let config = scratch("pause");
+        let routes = Routes {
+            default: Some("bot-paused".into()),
+            escalation: Some("bot-alert".into()),
+            ..Routes::default()
+        };
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let bots = Directory::fixture();
+        let mut state = State::default();
+        state.queue(pending("t-1", Some("p-1")));
+        flush_outbox(&config, &mcp, &routes, &mut state, |bot, _, _, _| {
+            assert_eq!(bot, "bot-paused");
+            Ok("conv-lead".into())
+        });
+        state.checkpoint(&config.state_path).unwrap();
+        let mut state = State::load(&config.state_path).unwrap();
+        let sends = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            follow_up(
+                &config,
+                &mcp,
+                &routes,
+                &mut state,
+                &bots,
+                |bot, task, id, text| {
+                    assert_eq!(bot, "bot-alert");
+                    assert!(matches!(task, Task::New { .. }));
+                    assert_eq!(id, "stop-t-1-escalation");
+                    assert!(text.contains("destination unavailable"));
+                    assert!(text.contains("Preserve model and effort locks"));
+                    sends.set(sends.get() + 1);
+                    Ok("conv-alert".into())
+                },
+            );
+        }
+        assert_eq!(sends.get(), 1);
+        assert_eq!(state.wakes[0].recovery.as_ref().unwrap().retries, 0);
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_project_or_removed_route_never_uses_the_old_destination() {
+        let config = scratch("no-route");
+        let t3 = fake_t3();
+        t3.up.store(false, Ordering::SeqCst);
+        let mcp = Mcp::new(t3.url, "token".into());
+        let routes = Routes {
+            escalation: Some("bot-alert".into()),
+            ..Routes::default()
+        };
+        let mut state = State::default();
+        state.queue(pending("unknown", None));
+        state.queue(pending("removed", Some("p-1")));
+        let mut approval = pending("approval", None);
+        approval.wake.kind = WakeKind::Approval;
+        state.queue(approval);
+        flush_outbox(&config, &mcp, &routes, &mut state, |_, _, _, _| {
+            panic!("stale delivery")
+        });
+        state.checkpoint(&config.state_path).unwrap();
+        let saved = State::load(&config.state_path).unwrap();
+        assert_eq!(saved.wakes.len(), 3);
+        assert!(
+            saved
+                .wakes
+                .iter()
+                .all(|w| matches!(w.recovery.as_ref().unwrap().phase, Phase::Unresolved(_)))
+        );
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
     #[test]
     fn failed_and_cap_recover_once_per_boundary_even_after_restart() {
         let config = scratch("recover");
@@ -1725,26 +1950,40 @@ mod tests {
         };
         let bots = Directory::fixture();
         let mcp = Mcp::new(fake_t3().url, "token".into());
-        let mut event = settled("stop", "t-1", 3);
-        event.kind = EventKind::RunSettled {
-            run_id: RUN.into(),
-            outcome: Outcome::Failed,
-        };
-        let Decision::Wake(wake) = decide(&event, &Snapshot::default(), &routes) else {
-            panic!()
-        };
-        for notice in [false, true] {
-            let queued = Queued {
-                wake: wake.clone(),
-                event_ms: 0,
-                notice,
-                attempts: 0,
-                sent_as: None,
-            };
+        for (project, notice, exclude) in [
+            (None, false, false),
+            (None, true, true),
+            (Some("other"), false, true),
+            (Some("other"), true, false),
+        ] {
+            let mut routes = routes.clone();
+            routes.projects.clear();
+            if exclude {
+                routes.ignore_projects.insert("ignore".into());
+            }
+            let mut queued = pending("t-1", project);
+            if project.is_some() {
+                queued.wake.via = Some(if notice { Via::Lead } else { Via::Default });
+                queued.wake.conversation = None;
+            }
+            queued.notice = notice;
             let mut state = State::default();
-            state.add_wake(record(&queued, now_ms() - FOLLOWUP_MS, None));
+            state.queue(queued);
+            state.checkpoint(&config.state_path).unwrap();
+            let mut state = State::load(&config.state_path).unwrap();
+            flush_outbox(&config, &mcp, &routes, &mut state, |bot, task, _, _| {
+                assert_eq!(bot, "bot-default");
+                assert!(matches!(task, Task::New { .. }));
+                Ok("conv".into())
+            });
+            assert_eq!(state.wakes[0].kind, if notice { "cap" } else { "failed" });
+            let r = state.wakes[0].recovery.as_ref().unwrap();
+            assert_eq!(r.project_id, project.unwrap_or("p-1"));
+            assert!(r.conversation.is_none());
             let ids = std::cell::RefCell::new(Vec::new());
-            let send = |bot: &str, _: Task, id: &str, _: &str| {
+            let send = |bot: &str, task: Task, id: &str, text: &str| {
+                assert_ne!(task, Task::Existing("conv-old"));
+                assert!(text.contains("Preserve model and effort locks"));
                 ids.borrow_mut().push((bot.to_owned(), id.to_owned()));
                 Ok("conv".into())
             };
@@ -1858,7 +2097,9 @@ mod tests {
             sent_as: None,
         });
         let mcp = Mcp::new(String::new(), String::new());
-        flush_outbox(&config, &mcp, &routes(), &mut state, |_, _, send_id, _| {
+        let mut routes = routes();
+        routes.bots.insert("driver".into(), "bot-b".into());
+        flush_outbox(&config, &mcp, &routes, &mut state, |_, _, send_id, _| {
             let saved = State::load(&config.state_path).unwrap();
             let ids: Vec<_> = saved.outbox.iter().map(|q| q.sent_as.as_deref()).collect();
             assert_eq!(
