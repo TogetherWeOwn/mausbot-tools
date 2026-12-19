@@ -1,6 +1,7 @@
 # Glossary
 
 - **Thread**: a T3 Code conversation. It is the unit `t3-wake` watches.
+- **Model lock**: the provider instance, model and effort a thread must keep until an owner approves a change.
 - **Stop**: the moment a thread ends its current turn and waits. A stop is what triggers a wake.
 - **Route**: an entry in `routes.json` that maps a T3 project to the bot that hears about its threads' stops. A `default` bot covers projects with no entry.
 - **Bot**: the automated agent that a route wakes.
