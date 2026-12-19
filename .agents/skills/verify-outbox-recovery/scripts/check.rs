@@ -9,6 +9,7 @@ fn questions(destinations: &[&str]) -> State {
     for (i, &conversation) in destinations.iter().enumerate() {
         state.queue(Queued {
             wake: Wake {
+                project_id: "p-1".into(),
                 kind: WakeKind::Question,
                 bot: "bot-driver".into(),
                 via: Some(Via::Driver),
@@ -69,14 +70,21 @@ fn snapshot(
         .expect("reset scratch state");
     let index = std::cell::Cell::new(0);
     let at_send = std::cell::OnceCell::new();
-    let send = |_: &str, task: Task, _: &str, _: &str| {
+    let attempted = std::cell::RefCell::new(HashMap::new());
+    let send = |_: &str, task: Task, send_id: &str, _: &str| {
         let Task::Existing(id) = task else {
             panic!("expected a driver conversation")
         };
         let i = index.get();
         index.set(i + 1);
+        let mut attempted = attempted.borrow_mut();
+        attempted.insert(id.to_owned(), send_id.to_owned());
         if i == prior.len() {
             let saved = State::load(&config.state_path).expect("reload at send");
+            for queued in &saved.outbox {
+                let conversation = queued.wake.conversation.as_ref().expect("driver");
+                assert_eq!(queued.sent_as.as_ref(), attempted.get(conversation));
+            }
             at_send.set((id.to_owned(), saved)).expect("one snapshot");
         }
         match prior.get(i) {
@@ -84,7 +92,9 @@ fn snapshot(
             _ => Ok(id.to_owned()),
         }
     };
-    flush_outbox(config, mcp, &Routes::default(), &mut state, send);
+    let mut routes = Routes::default();
+    routes.bots.insert("driver".into(), "bot-driver".into());
+    flush_outbox(config, mcp, &routes, &mut state, send);
     assert_eq!(index.get(), batches, "check the grouping assumption");
     at_send.into_inner().expect("expected send did not happen")
 }

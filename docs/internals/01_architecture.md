@@ -20,9 +20,11 @@ Config and secrets live outside the repository, in `~/.config/t3-wake/` for `t3-
 
 T3 retains events for a limited time and goes offline during updates. After a gap, a thread's current state may be the only evidence of a stop or unanswered question. Reconciliation must survive a restart and use the same send ids as live events so replay cannot wake a bot twice.
 
-## A bot that refuses a wake is replaced by the default bot
+## Recovery belongs to the original stop
 
-A lead that runs out of usage would miss every stop without a fallback. Only an explicit refusal justifies switching bots. A timeout leaves delivery uncertain. If a bot accepts a wake but cannot act on it, the follow-up count (`acted`) is the only trace.
+A timeout leaves delivery uncertain. Escalation reports the blocker without replaying the work on a second bot. Reminders and escalation have distinct, repeatable send IDs and never enter the hourly cap or start their own follow-ups. A cap notice retains the stop ID so replay cannot also deliver a held copy. Historical action measurements do not authorize new sends.
+
+The saved cursor covers every due bundle before the first send. Each checkpoint must preserve all remaining wakes. Only the batch about to be sent gets its delivery ID. After a restart, an attempted batch must keep its destination and ID because it may already have arrived. Unsent wakes use the current routes before grouping.
 
 ## Trust boundaries
 

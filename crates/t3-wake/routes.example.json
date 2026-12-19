@@ -1,6 +1,8 @@
 {
   "default": "<bot name or id that hears stops in projects with no lead>",
   "approval": "<bot name or id that tells the owner about approval requests>",
+  "escalation": "<bot name or id that handles unacted stops and delivery failures>",
+  "ignore_projects": ["<scratch project id>", "<retired project id>"],
   "projects": {
     "<T3 project id>": { "bot": "<that project's lead bot name or id>", "name": "<display name used in wake text>" }
   },
