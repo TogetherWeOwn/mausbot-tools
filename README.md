@@ -4,6 +4,7 @@ Small internal operations tools, one Rust crate per tool. Each tool is determini
 
 - [**safe-archive-guard**](./crates/safe-archive-guard/README.md) checks whether a local path is idle before archival or deletion.
 - **t3-wake**: a daemon that wakes a bot when a T3 Code thread stops.
+- [**omb-board**](./crates/omb-board/README.md) reads the live engineering queue and verifies GitHub Project status changes.
 
 ## Documentation
 
