@@ -23,6 +23,29 @@ pub struct WakeRecord {
     pub sent_ms: i64,
     pub notice: bool,
     pub acted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
+    #[serde(default)]
+    pub undelivered: bool,
+}
+
+// Only newly issued wakes carry this state. Historical acted=false is telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Recovery {
+    pub project_id: String,
+    pub run_id: Option<String>,
+    pub conversation: Option<String>,
+    pub retries: u8,
+    pub next_ms: i64,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    Escalate(String),
+    Escalated(String),
+    Unresolved(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +103,7 @@ pub struct State {
     pub wakes: Vec<WakeRecord>,
     pub last_logged_day: Option<String>,
     pub last_auth_alert_day: Option<String>,
+    pub failed_auth_alert: Option<String>,
     pub counts: BTreeMap<String, DayCounts>,
     #[serde(default)]
     pub conversations: Vec<Conversation>,
@@ -103,10 +127,19 @@ impl State {
     }
 
     pub fn save(&mut self, path: &Path, now_ms: i64) -> io::Result<()> {
-        self.wakes.retain(|w| now_ms - w.sent_ms < KEEP_MS);
+        self.wakes.retain(|w| {
+            now_ms - w.sent_ms < KEEP_MS
+                || w.recovery
+                    .as_ref()
+                    .is_some_and(|r| !matches!(r.phase, Phase::Escalated(_)))
+        });
         self.conversations.retain(|c| now_ms - c.used_ms < KEEP_MS);
         let keep_from = day_of(now_ms - KEEP_MS);
         self.counts.retain(|day, _| *day >= keep_from);
+        self.checkpoint(path)
+    }
+
+    pub fn checkpoint(&self, path: &Path) -> io::Result<()> {
         write_atomic(
             path,
             &serde_json::to_vec_pretty(self).map_err(io::Error::other)?,
@@ -126,12 +159,12 @@ impl State {
         let sent = self
             .wakes
             .iter()
-            .filter(|w| w.thread_id == thread_id && w.sent_ms >= since_ms)
+            .filter(|w| w.kind != "approval" && w.thread_id == thread_id && w.sent_ms >= since_ms)
             .count();
         sent + self
             .outbox
             .iter()
-            .filter(|q| q.wake.thread_id == thread_id)
+            .filter(|q| q.wake.kind != WakeKind::Approval && q.wake.thread_id == thread_id)
             .count()
     }
 
@@ -148,6 +181,8 @@ impl State {
                 }
                 batch[0].sent_as.is_none()
                     && !routes.fresh_for(&queued.wake.bot)
+                    && (batch[0].wake.kind == WakeKind::Approval)
+                        == (queued.wake.kind == WakeKind::Approval)
                     && batch[0].destination() == queued.destination()
             }) {
                 Some(batch) => batch.push(queued),
@@ -184,11 +219,21 @@ impl State {
     }
 
     pub fn add_wake(&mut self, record: WakeRecord) {
-        self.held.retain(|h| h.wake.thread_id != record.thread_id);
+        if record.kind != "approval" {
+            self.held
+                .retain(|h| h.wake.thread_id != record.thread_id || h.event_ms > record.event_ms);
+        }
         self.wakes.push(record);
     }
 
     pub fn hold(&mut self, wake: Wake, event_ms: i64) {
+        if self
+            .held
+            .iter()
+            .any(|h| h.wake.thread_id == wake.thread_id && h.event_ms >= event_ms)
+        {
+            return;
+        }
         self.held.retain(|h| h.wake.thread_id != wake.thread_id);
         self.held.push(HeldWake { wake, event_ms });
     }
@@ -200,7 +245,7 @@ impl State {
             });
         self.held = waiting;
         due.into_iter()
-            .filter(|h| !self.already_sent(&h.wake.send_id))
+            .filter(|h| !self.already_sent(&h.wake.send_id) && !self.covered_by_notice(&h.wake))
             .collect()
     }
 
@@ -228,6 +273,20 @@ impl State {
                 used_ms: now_ms,
             }),
         }
+    }
+
+    // Older cap notices were keyed by hour, so a replay cannot find them by stop ID.
+    pub fn covered_by_notice(&self, wake: &Wake) -> bool {
+        let ordinal = wake
+            .run_id
+            .as_deref()
+            .and_then(|id| crate::decide::run_ordinal(id).parse::<u64>().ok());
+        self.wakes.iter().any(|w| {
+            w.notice
+                && w.thread_id == wake.thread_id
+                && ((ordinal.is_some() && w.run_ordinal == ordinal)
+                    || (wake.request_id.is_some() && w.request_id == wake.request_id))
+        })
     }
 
     pub fn already_sent(&self, send_id: &str) -> bool {
@@ -279,7 +338,7 @@ impl Daily {
 pub fn summarize(day: &str, wakes: &[WakeRecord]) -> Daily {
     let of_day: Vec<&WakeRecord> = wakes
         .iter()
-        .filter(|w| !w.notice && day_of(w.sent_ms) == day)
+        .filter(|w| !w.undelivered && !w.notice && day_of(w.sent_ms) == day)
         .collect();
     let mut latencies: Vec<i64> = of_day
         .iter()
@@ -439,6 +498,7 @@ mod tests {
 
     fn held_wake(thread: &str, ordinal: u32) -> Wake {
         Wake {
+            project_id: "p-1".into(),
             bot: "bot-a".into(),
             via: Some(crate::decide::Via::Lead),
             kind: crate::decide::WakeKind::Parked,
@@ -456,6 +516,7 @@ mod tests {
             thread_id: thread.into(),
             send_id: send_id.into(),
             sent_ms,
+            event_ms: sent_ms,
             ..WakeRecord::default()
         }
     }

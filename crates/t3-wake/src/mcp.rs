@@ -87,6 +87,9 @@ const CARD_TYPES: [&str; 4] = [
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ThreadState {
+    pub project_id: Option<String>,
+    pub latest_run_id: Option<String>,
+    pub active_run_id: Option<String>,
     pub title: String,
     pub run_count: u64,
     pub pending_request_count: u32,
@@ -640,6 +643,15 @@ fn read_snapshot(
 ) -> Result<Snapshot, McpError> {
     let mut page = read(MessageCursor::Newest)?;
     let mut snapshot = header_snapshot(&page);
+    let thread = &page["thread"];
+    snapshot.superseded = thread["latestRunId"]
+        .as_str()
+        .is_some_and(|id| id != run_id)
+        || thread["runCount"]
+            .as_u64()
+            .zip(crate::decide::run_ordinal(run_id).parse::<u64>().ok())
+            .is_some_and(|(count, ordinal)| count > ordinal);
+
     snapshot.facts.title = title_of(&page);
     snapshot.facts.run = run_time_ms(&page, run_id, "startedAt")
         .zip(run_time_ms(&page, run_id, "completedAt"))
@@ -802,6 +814,7 @@ fn header_snapshot(page: &Value) -> Snapshot {
         })
     };
     Snapshot {
+        superseded: false,
         active_run_id: thread
             .get("activeRunId")
             .and_then(Value::as_str)
@@ -823,14 +836,21 @@ fn header_snapshot(page: &Value) -> Snapshot {
 
 pub fn parse_thread_state(page: &Value) -> Option<ThreadState> {
     let thread = page.get("thread")?;
+    let snapshot = header_snapshot(page);
     Some(ThreadState {
+        project_id: thread["projectId"].as_str().map(str::to_owned),
+        latest_run_id: thread
+            .get("latestRunId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        active_run_id: snapshot.active_run_id,
         title: thread
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
         run_count: thread.get("runCount")?.as_u64()?,
-        pending_request_count: header_snapshot(page).pending_request_count,
+        pending_request_count: snapshot.pending_request_count,
         settled: thread
             .get("settled")
             .and_then(Value::as_bool)
@@ -1039,6 +1059,9 @@ mod tests {
         assert_eq!(
             state,
             ThreadState {
+                project_id: None,
+                latest_run_id: None,
+                active_run_id: None,
                 title: "Fix it".into(),
                 run_count: 6,
                 pending_request_count: 0,
