@@ -198,7 +198,7 @@ fn a_live_binary_needs_neither_a_matching_cwd_nor_an_open_descriptor() {
         .spawn()
         .unwrap();
     // Only expose the process we started to the probe.
-    let link = proc.join("1");
+    let link = proc.join(child.id().to_string());
     let result = symlink(format!("/proc/{}", child.id()), &link);
     let inspect =
         |path| Target::inspect(path, SystemTime::now()).and_then(|t| processes::scan(&proc, &t));
@@ -212,33 +212,95 @@ fn a_live_binary_needs_neither_a_matching_cwd_nor_an_open_descriptor() {
     assert_eq!(inspect(&deps), Err("process_probe_unavailable"));
 }
 
+fn idle_task(task: &Path, cwd: &Path) {
+    fs::create_dir_all(task.join("fd")).unwrap();
+    symlink(cwd, task.join("cwd")).unwrap();
+    symlink(std::env::current_exe().unwrap(), task.join("exe")).unwrap();
+}
+
 #[test]
-fn partial_proc_and_open_child_files_block_an_otherwise_idle_tree() {
+fn worker_only_descriptors_and_working_directories_protect_the_target() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let proc = root.join("proc");
     let pid = proc.join("1");
     let deps = root.join("deps");
     let file = deps.join("file");
-    fs::create_dir_all(&pid).unwrap();
+    let worker = pid.join("task/2");
+    idle_task(&pid, &proc);
+    idle_task(&pid.join("task/1"), &proc);
+    idle_task(&worker, &proc);
+    fs::write(pid.join("status"), "Threads:\t2\n").unwrap();
     fs::create_dir(&deps).unwrap();
     fs::write(&file, b"fixture").unwrap();
     settle(&file);
     settle(&deps);
     let target = Target::inspect(&deps, SystemTime::now()).unwrap();
     let scan = || processes::scan(&proc, &target);
-    symlink(&proc, pid.join("cwd")).unwrap();
-    symlink(std::env::current_exe().unwrap(), pid.join("exe")).unwrap();
-    assert_eq!(scan(), Err("process_probe_unavailable"));
-    fs::create_dir(pid.join("fd")).unwrap();
     assert!(scan().is_ok());
-    symlink(&file, pid.join("fd/3")).unwrap();
+    symlink(&file, worker.join("fd/3")).unwrap();
     assert_eq!(scan(), Err("open_file_descriptor"));
-    fs::remove_file(&file).unwrap();
+    fs::remove_file(worker.join("fd/3")).unwrap();
+    fs::remove_file(worker.join("cwd")).unwrap();
     assert_eq!(scan(), Err("process_probe_unavailable"));
-    fs::remove_file(pid.join("cwd")).unwrap();
-    symlink(root, pid.join("cwd")).unwrap();
+    symlink(root, worker.join("cwd")).unwrap();
     assert_eq!(scan(), Err("active_process_cwd"));
+    fs::remove_dir_all(&worker).unwrap();
+    fs::write(pid.join("status"), "Threads:\t1\n").unwrap();
+    assert!(scan().is_ok());
+}
+
+#[test]
+fn partial_task_lists_or_changes_between_scans_never_clear_a_target() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let proc = root.join("proc");
+    let pid = proc.join("1");
+    let leader = pid.join("task/1");
+    let worker = pid.join("task/2");
+    let status = pid.join("status");
+    let file = root.join("file");
+    fs::write(&file, b"fixture").unwrap();
+    settle(&file);
+    let path = root.join("statev2.sqlite");
+    fixture(&path);
+    let check = || verify(&path, &file, |target| processes::scan(&proc, target));
+    let invalid = Err("process_probe_unavailable");
+    fs::create_dir_all(&pid).unwrap();
+    fs::write(&status, "Threads:\t1\n").unwrap();
+    assert_eq!(check(), invalid);
+    idle_task(&worker, &proc);
+    assert_eq!(check(), invalid); // missing leader
+    fs::write(&status, "Threads:\t2\n").unwrap();
+    idle_task(&leader, &proc);
+    assert_eq!(check(), Ok(()));
+    // Both scans see the same threads and neither sees a target overlap.
+    // A worker changing just its own descriptor table still invalidates the scan.
+    let fd = worker.join("fd/4");
+    let changed = verify(&path, &file, |target| {
+        let snapshot = processes::scan(&proc, target)?;
+        if !fd.exists() {
+            symlink(&path, &fd).unwrap();
+        }
+        Ok(snapshot)
+    });
+    assert_eq!(changed, Err("evidence_changed"));
+    let changed = verify(&path, &file, |target| {
+        let snapshot = processes::scan(&proc, target)?;
+        if worker.exists() {
+            fs::remove_dir_all(&worker).unwrap();
+            fs::write(&status, "Threads:\t1\n").unwrap();
+        }
+        Ok(snapshot)
+    });
+    assert_eq!(changed, Err("evidence_changed"));
+    fs::write(&status, "Threads:\t2\n").unwrap();
+    assert_eq!(check(), invalid); // incomplete list
+    idle_task(&worker, &proc);
+    symlink(root.join("gone"), worker.join("fd/4")).unwrap();
+    assert_eq!(check(), invalid);
+    fs::remove_dir_all(worker.join("fd")).unwrap();
+    assert_eq!(check(), invalid);
 }
 
 #[test]
@@ -289,15 +351,6 @@ fn changes_between_probes_invalidate_the_decision_even_with_old_mtimes() {
             db.execute_batch("INSERT INTO projection_projects VALUES('p','unused')")
                 .unwrap();
             Ok(Default::default())
-        }),
-        changed
-    );
-    let mut snapshot = processes::Snapshot::new();
-    assert_eq!(
-        verify(&path, &file, |_| {
-            let before = snapshot.clone();
-            snapshot.insert("1".into(), ("cwd".into(), (1, 1)));
-            Ok(before)
         }),
         changed
     );

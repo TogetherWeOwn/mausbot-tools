@@ -11,7 +11,7 @@ Set `T3_STATE_DB` to the authoritative local T3 Code `statev2.sqlite`. A stale c
 
 Proceed only on exit **0** with `{"allow":true,"reason":"safe_idle_target"}`. Exit **1** means refusal. Treat any other failure, missing output, or unexpected response as refusal too. For example, an old binary can still return `{"allow":false,"reason":"live_executable"}`.
 
-The target and every descendant must be at least one hour old. The guard refuses symlinks in the target path or tree, special files, inaccessible entries, and any overlap in either direction with an active T3 workspace or process working directory. An executable or open file in the tree also blocks the operation, including through a hard link.
+The target and every descendant must be at least one hour old. The guard refuses symlinks in the target path or tree, special files, inaccessible entries, and any overlap in either direction with an active T3 workspace or a thread’s working directory. An executable or open file in the tree also blocks the operation, including through a hard link. Linux worker threads can have their own working directories and open files, so the guard needs visibility into every thread.
 
 An unsettled, unarchived, undeleted thread protects its worktree, or its project root if it has no separate worktree. A nonterminal run protects that workspace even if the thread is settled or archived. The guard needs the T3 v2 thread and run projections and project table. A database in WAL mode needs its existing WAL and shared-memory files.
 

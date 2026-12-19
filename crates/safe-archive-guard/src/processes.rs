@@ -47,28 +47,68 @@ pub fn scan(proc: &Path, target: &Target) -> Check<Snapshot> {
             pid.clone(),
             (PathBuf::new(), id(&entry.metadata().map_err(|_| INVALID)?)),
         );
-        for (link, reason) in [("cwd", "active_process_cwd"), ("exe", "live_executable")] {
-            let path = pid.join(link);
-            let (resolved, key) = resolve(&path, false).map_err(|_| INVALID)?;
-            if target.overlaps(&resolved, key) {
-                return Err(reason);
+        // A worker can unshare its descriptor table or filesystem state.
+        // The task list includes the leader, so inspect each thread exactly once.
+        let tasks = pid.join("task");
+        let expected = thread_count(&pid)?;
+        let mut seen = 0;
+        for task in fs::read_dir(&tasks).map_err(|_| INVALID)? {
+            let task = task.map_err(|_| INVALID)?;
+            let meta = task.metadata().map_err(|_| INVALID)?;
+            if !meta.is_dir() || !task.file_name().as_bytes().iter().all(u8::is_ascii_digit) {
+                return Err(INVALID);
             }
-            snapshot.insert(path, (resolved, key));
+            let path = task.path();
+            if snapshot
+                .insert(path.clone(), (PathBuf::new(), id(&meta)))
+                .is_some()
+            {
+                return Err(INVALID);
+            }
+            scan_task(&path, target, &mut snapshot)?;
+            seen += 1;
         }
-        // Keep the iterator alive while inspecting our own directory descriptor.
-        for fd in fs::read_dir(pid.join("fd")).map_err(|_| INVALID)? {
-            let path = fd.map_err(|_| INVALID)?.path();
-            let (resolved, key) = resolve(&path, true).map_err(|_| INVALID)?;
-            if target.contains(&resolved, key) {
-                return Err("open_file_descriptor");
-            }
-            snapshot.insert(path, (resolved, key));
+        if !snapshot.contains_key(&tasks.join(entry.file_name()))
+            || seen != expected
+            || thread_count(&pid)? != expected
+        {
+            return Err(INVALID);
         }
     }
     if snapshot.is_empty() {
         return Err(INVALID);
     }
     Ok(snapshot)
+}
+
+fn thread_count(pid: &Path) -> Check<usize> {
+    let status = fs::read_to_string(pid.join("status")).map_err(|_| INVALID)?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or(INVALID)
+}
+
+fn scan_task(task: &Path, target: &Target, snapshot: &mut Snapshot) -> Check<()> {
+    for (link, reason) in [("cwd", "active_process_cwd"), ("exe", "live_executable")] {
+        let path = task.join(link);
+        let (resolved, key) = resolve(&path, false).map_err(|_| INVALID)?;
+        if target.overlaps(&resolved, key) {
+            return Err(reason);
+        }
+        snapshot.insert(path, (resolved, key));
+    }
+    // Keep the iterator alive while inspecting our own directory descriptor.
+    for fd in fs::read_dir(task.join("fd")).map_err(|_| INVALID)? {
+        let path = fd.map_err(|_| INVALID)?.path();
+        let (resolved, key) = resolve(&path, true).map_err(|_| INVALID)?;
+        if target.contains(&resolved, key) {
+            return Err("open_file_descriptor");
+        }
+        snapshot.insert(path, (resolved, key));
+    }
+    Ok(())
 }
 
 fn resolve(link: &Path, descriptor: bool) -> io::Result<(PathBuf, Id)> {
