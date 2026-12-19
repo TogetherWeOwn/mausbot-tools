@@ -3,6 +3,7 @@
 Small internal operations tools, one Rust crate per tool. Each tool is deterministic: it reacts to events with plain code and makes no model calls.
 
 - **t3-wake**: a daemon that wakes a bot when a T3 Code thread stops.
+- [**omb-board**](./crates/omb-board/README.md) reads the live engineering queue and verifies GitHub Project status changes.
 
 ## Documentation
 
