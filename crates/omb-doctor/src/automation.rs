@@ -30,10 +30,12 @@ struct Script {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ScriptRun {
     at: u64,
     outcome: String,
     output: Option<String>,
+    error_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,12 +57,28 @@ struct Skips {
     last_at: u64,
 }
 
-// The runner prepends its own error to captured output. Never search arbitrary
-// logs, prompts or successful output for words like "timeout".
-fn timeout(message: &str) -> bool {
+enum Failure {
+    Timeout,
+    Other,
+    MissingDetail,
+}
+
+fn failure(code: Option<&str>, detail: Option<&str>) -> Failure {
+    // The runner prepends its error to captured output. Only match the first line.
+    let message = detail.unwrap_or_default();
     let line = message.lines().next().unwrap_or_default();
     let error = line.strip_prefix("The script failed: ").unwrap_or(line);
-    error == "The script ran out of time (30 s)."
+    if matches!(
+        code,
+        Some("routines.server.overLimit" | "routines.server.overOwnLimit")
+    ) || error == "The script ran out of time (30 s)."
+    {
+        Failure::Timeout
+    } else if message.trim().is_empty() && code.is_none_or(|s| s.trim().is_empty()) {
+        Failure::MissingDetail
+    } else {
+        Failure::Other
+    }
 }
 
 fn check_script(
@@ -85,18 +103,15 @@ fn check_script(
         check.unknown("no script result", row);
         return;
     };
-    if !window.valid(last.at) || last.at < window.since {
+    let current = window.valid(last.at) && last.at >= window.since;
+    if !current {
         check.unknown("stale or invalid script result", row);
     }
     match last.outcome.as_str() {
-        "failed" => match last.output.as_deref() {
-            Some(output) if timeout(output) => check.incident(
-                (window.since..=window.now).contains(&last.at),
-                "script timed out",
-                row,
-            ),
-            Some(output) if !output.trim().is_empty() => {}
-            _ => check.unknown("missing script failure detail", row),
+        "failed" => match failure(last.error_code.as_deref(), last.output.as_deref()) {
+            Failure::Timeout => check.incident(current, "script timed out", row),
+            Failure::Other => check.incident(current, "script failed", row),
+            Failure::MissingDetail => check.unknown("missing script failure detail", row),
         },
         "quiet" | "sent" | "held" | "done" => {}
         _ => check.unknown("unknown script outcome", row),
@@ -150,21 +165,15 @@ pub fn routines(data: Routines, window: Window, check: &mut Check) {
         let current = enabled.get(&run.routine_id) == Some(&true) && at >= window.since;
         match run.status.as_str() {
             "missed" | "skipped" => check.incident(current, "review missed run", i + 1),
-            "failed" | "cancelled"
-                if matches!(
-                    run.error_code.as_deref(),
-                    Some("routines.server.overLimit" | "routines.server.overOwnLimit")
-                ) || run.error.as_deref().is_some_and(timeout) =>
-            {
-                check.incident(current, "run timed out", i + 1);
+            "failed" | "cancelled" => {
+                match failure(run.error_code.as_deref(), run.error.as_deref()) {
+                    Failure::Timeout => check.incident(current, "run timed out", i + 1),
+                    _ if run.status == "cancelled" => {}
+                    Failure::Other => check.incident(current, "run failed", i + 1),
+                    Failure::MissingDetail => check.unknown("missing run failure detail", i + 1),
+                }
             }
-            "failed"
-                if run.error_code.is_none()
-                    && run.error.as_deref().is_none_or(|s| s.trim().is_empty()) =>
-            {
-                check.unknown("missing run failure detail", i + 1);
-            }
-            "completed" | "failed" | "cancelled" | "running" | "queued" | "waiting" => {}
+            "completed" | "running" | "queued" | "waiting" => {}
             _ => check.unknown("unknown run status", i + 1),
         }
     }

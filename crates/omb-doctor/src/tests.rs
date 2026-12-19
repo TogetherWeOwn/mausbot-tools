@@ -62,6 +62,45 @@ fn script_limit_counts_bytes_and_only_runner_failures_are_timeouts() {
 }
 
 #[test]
+fn failed_runs_distinguish_ordinary_errors_timeouts_and_missing_details() {
+    let store = json!({"version":1,"routines":[
+        {"id":"a","enabled":true}, {"id":"b","enabled":false}
+    ],"runs":[
+        {"routineId":"a","createdAt":NOW,"status":"failed","error":"private detail"},
+        {"routineId":"a","createdAt":NOW,"status":"failed","errorCode":"private.code"},
+        {"routineId":"a","createdAt":NOW,"status":"failed","errorCode":"routines.server.overLimit"},
+        {"routineId":"a","createdAt":NOW,"status":"failed","errorCode":" ","error":""},
+        {"routineId":"a","createdAt":WINDOW.since-1,"status":"failed","error":"private detail"},
+        {"routineId":"b","createdAt":NOW,"status":"failed","error":"private detail"}
+    ]});
+    let mut check = Check::default();
+    automation::routines(serde_json::from_value(store).unwrap(), WINDOW, &mut check);
+    assert_eq!(check.issues["run failed"], [1, 2]);
+    assert_eq!(check.issues["run timed out"], [3]);
+    assert_eq!(check.unavailable["missing run failure detail"], [4]);
+    assert_eq!(check.history["run failed"], 2);
+}
+
+#[test]
+fn failed_scripts_are_visible_even_without_a_run_record() {
+    let script = |id, output, code| {
+        json!({
+            "id":id, "enabled":true, "script":{"code":"return 1"},
+            "scriptRun":{"at":NOW,"outcome":"failed","output":output,"errorCode":code}
+        })
+    };
+    let store = json!({"version":1,"runs":[],"routines":[
+        script("a", Some("private detail"), None),
+        script("b", None, Some("private.code")),
+        script("c", Some(" "), None)
+    ]});
+    let mut check = Check::default();
+    automation::routines(serde_json::from_value(store).unwrap(), WINDOW, &mut check);
+    assert_eq!(check.issues["script failed"], [1, 2]);
+    assert_eq!(check.unavailable["missing script failure detail"], [3]);
+}
+
+#[test]
 fn an_unrelated_conflict_is_not_a_paused_webhook() {
     let attempt = |at, reason| {
         json!({

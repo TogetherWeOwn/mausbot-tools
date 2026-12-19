@@ -63,7 +63,10 @@ previous binary. There is no state migration or repair step.
   inline script needs a recent result. Check the latest saved script result
   separately from run history because a script can fail before creating a run.
   Only the latest script result is retained. The budget is 8,192 UTF-8 bytes.
-  Missed runs and timeouts on disabled or removed routines are historical.
+  Run and script failures are reported separately from timeouts. A failure
+  with only an error code still counts. Without a code or a nonblank message,
+  failure evidence is incomplete. Missed and failed runs on disabled or
+  removed routines are historical.
 - A paused rejection needs HTTP 409, a rejected outcome and the runner's paused
   reason. Re-enabled webhooks count as history. Other conflicts do not prove a pause.
 - Static settings, memory and skills can legitimately remain unchanged for
