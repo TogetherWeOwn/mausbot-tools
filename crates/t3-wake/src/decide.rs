@@ -47,6 +47,7 @@ pub struct Driver {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub superseded: bool,
     pub active_run_id: Option<String>,
     pub pending_request_count: u32,
     pub pending_background_tasks: u32,
@@ -132,6 +133,10 @@ pub struct Routes {
     #[serde(default)]
     pub approval: Option<String>,
     #[serde(default)]
+    pub escalation: Option<String>,
+    #[serde(default)]
+    pub ignore_projects: HashSet<String>,
+    #[serde(default)]
     pub projects: HashMap<String, Route>,
     #[serde(default)]
     pub bots: HashMap<String, String>,
@@ -180,22 +185,32 @@ impl Routes {
     }
 
     pub fn route(&self, project_id: &str, driver: Option<&Driver>) -> Option<(&str, Via)> {
-        if let Some(bot) = driver.and_then(|d| self.bot_of(d)) {
+        if self.ignore_projects.contains(project_id) {
+            return None;
+        }
+        let driver_bot = driver.and_then(|d| self.bot_of(d));
+        let lead = self.projects.get(project_id);
+        let target = lead.map(|p| p.bot.as_str()).or(self.default.as_deref());
+        // Project routing still accepts a conversation belonging to the chosen bot.
+        if let Some(bot) = driver_bot.filter(|bot| self.escalation.is_none() || target == Some(bot))
+        {
             return Some((bot, Via::Driver));
         }
-        let (bot, via) = match self.projects.get(project_id) {
-            Some(lead) => (lead.bot.as_str(), Via::Lead),
-            None => (self.default.as_deref()?, Via::Default),
-        };
-        let via = if driver.is_some() {
+        let bot = target?;
+        let via = if driver.is_some() && driver_bot.is_none() {
             Via::UnknownDriver
+        } else if lead.is_some() {
+            Via::Lead
         } else {
-            via
+            Via::Default
         };
         Some((bot, via))
     }
 
     pub fn fall_back(&self, wake: &mut Wake) -> bool {
+        if wake.kind == WakeKind::Approval || wake.via == Some(Via::Fallback) {
+            return false;
+        }
         match self.default.as_deref() {
             Some(default) if default != wake.bot => {
                 wake.bot = default.to_owned();
@@ -212,7 +227,13 @@ impl Routes {
     }
 
     fn approver(&self) -> Option<&str> {
-        self.approval.as_deref().or(self.default.as_deref())
+        self.approval.as_deref().or_else(|| {
+            if self.escalation.is_none() {
+                self.default.as_deref()
+            } else {
+                None
+            }
+        })
     }
 
     fn project_name<'a>(&'a self, project_id: &'a str) -> &'a str {
@@ -246,6 +267,8 @@ impl WakeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Wake {
+    #[serde(default)]
+    pub project_id: String,
     pub bot: String,
     pub via: Option<Via>,
     pub kind: WakeKind,
@@ -259,6 +282,7 @@ pub struct Wake {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
+    IgnoredProject,
     SubagentChild,
     InputResolved,
     StoppedOnPurpose,
@@ -338,6 +362,17 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
     if event.is_subagent_child {
         return Decision::Skip(Skip::SubagentChild);
     }
+    if routes.ignore_projects.contains(&event.project_id)
+        && !matches!(
+            event.kind,
+            EventKind::NeedsInput {
+                kind: InputKind::Approval,
+                ..
+            } | EventKind::InputResolved { .. }
+        )
+    {
+        return Decision::Skip(Skip::IgnoredProject);
+    }
     let project = routes.project_name(&event.project_id);
     match &event.kind {
         EventKind::InputResolved { .. } => Decision::Skip(Skip::InputResolved),
@@ -390,6 +425,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 ),
             };
             Decision::Wake(Wake {
+                project_id: event.project_id.clone(),
                 bot: bot.to_owned(),
                 via,
                 kind: wake_kind,
@@ -402,6 +438,9 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
             })
         }
         EventKind::RunSettled { run_id, outcome } => {
+            if snapshot.superseded {
+                return Decision::Skip(Skip::Superseded);
+            }
             let (wake_kind, outcome_word) = match outcome {
                 Outcome::Interrupted | Outcome::Cancelled => {
                     return Decision::Skip(Skip::StoppedOnPurpose);
@@ -442,6 +481,7 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 "",
             );
             Decision::Wake(Wake {
+                project_id: event.project_id.clone(),
                 bot: bot.to_owned(),
                 via: Some(via),
                 kind: wake_kind,
@@ -777,13 +817,9 @@ pub fn held_still_stands(wake: &Wake, run_count: u64, pending_requests: u32) -> 
     }
 }
 
-pub fn cap_notice(thread_id: &str, hour_bucket: i64, wake_text: &str) -> (String, String) {
-    let text = format!(
+pub fn cap_notice(thread_id: &str, wake_text: &str) -> String {
+    format!(
         "[t3-wake] thread {thread_id} hit {HOURLY_CAP} wakes this hour. Later stops are held, and the newest one is delivered when the hour window frees up. This message stands for the latest stop:\n{wake_text}"
-    );
-    (
-        send_id(WakeKind::Notice, thread_id, &hour_bucket.to_string()),
-        text,
     )
 }
 
@@ -808,7 +844,7 @@ mod tests {
             )]),
             bots: HashMap::from([("Worker-B".to_owned(), "bot-b".to_owned())]),
             secrets_vault: None,
-            fresh: Vec::new(),
+            ..Routes::default()
         }
     }
 
@@ -1389,7 +1425,7 @@ mod tests {
         assert_eq!(&seen[..6], &[Cap::Send; 6]);
         assert_eq!(seen[6], Cap::NoticeOnly);
         assert_eq!(&seen[7..], &[Cap::Hold; 2]);
-        let (_, notice) = cap_notice(THREAD, 0, "[t3-wake] the stop it stands for");
+        let notice = cap_notice(THREAD, "[t3-wake] the stop it stands for");
         assert!(
             notice.ends_with("\n[t3-wake] the stop it stands for"),
             "{notice}"
@@ -1673,16 +1709,55 @@ mod tests {
     }
 
     #[test]
+    fn project_routing_ignores_exact_ids_and_keeps_approval_separate() {
+        let mut routes = routes();
+        routes.escalation = Some("bot-alert".into());
+        routes.approval = Some("bot-approval".into());
+        routes.default = Some("bot-default".into());
+        let snapshot = driven_by("worker-b");
+        let mut event = settled(Outcome::Failed);
+        assert_eq!(wake_of(decide(&event, &snapshot, &routes)).bot, "lead-a");
+        routes.ignore_projects.insert(PROJECT.into());
+        for event in [&event, &needs_input(InputKind::UserInput)] {
+            assert_eq!(
+                decide(event, &snapshot, &routes),
+                Decision::Skip(Skip::IgnoredProject)
+            );
+        }
+        event.project_id = format!("{PROJECT}-new");
+        assert_eq!(
+            wake_of(decide(&event, &snapshot, &routes)).bot,
+            "bot-default"
+        );
+        let mut approval = wake_of(decide(
+            &needs_input(InputKind::Approval),
+            &snapshot,
+            &routes,
+        ));
+        assert_eq!(approval.bot, "bot-approval");
+        assert!(!routes.fall_back(&mut approval));
+        routes.approval = None;
+        assert_eq!(
+            decide(&needs_input(InputKind::Approval), &snapshot, &routes),
+            Decision::Skip(Skip::NoRoute(WakeKind::Approval))
+        );
+        assert!(serde_json::from_str::<Routes>(r#"{"ignore_projects":{"scratch":true}}"#).is_err());
+    }
+
+    #[test]
     fn the_example_config_sets_every_field() {
         let Routes {
             default,
             approval,
+            escalation,
+            ignore_projects,
             projects,
             bots,
             secrets_vault,
             fresh,
         } = serde_json::from_str(include_str!("../routes.example.json")).unwrap();
         assert!(default.is_some() && approval.is_some() && secrets_vault.is_some());
+        assert!(escalation.is_some() && !ignore_projects.is_empty());
         assert!(!bots.is_empty() && !fresh.is_empty());
         let Route { bot, name } = projects.into_values().next().unwrap();
         assert!(!bot.is_empty() && name.is_some());

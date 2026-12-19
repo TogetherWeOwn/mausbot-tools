@@ -17,8 +17,8 @@ use decide::{
     WakeKind, bundle_send_id, bundle_text, cap, cap_notice, decide, held_still_stands,
 };
 use mcp::{ListedThread, Mcp, McpError};
-use openmausbot::Task;
-use store::{FOLLOWUP_MS, Queued, State, WakeRecord, days_to_log, summarize};
+use openmausbot::{Directory, Task};
+use store::{FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord, days_to_log, summarize};
 
 const STREAMS: [&str; 3] = [
     "thread.needs_input",
@@ -113,6 +113,13 @@ fn run() -> Result<(), String> {
             Ok(fresh) => routes = fresh,
             Err(why) => log!("routes unreadable, keeping the last good copy: {why}"),
         }
+        let bots = Directory::default();
+        let send = |bot: &str, task: Task, id: &str, text: &str| {
+            if routes.escalation.is_some() && bots.unavailable(bot) {
+                return Err("destination unavailable".into());
+            }
+            openmausbot::send(bot, task, id, text)
+        };
         let tick_ms = now_ms();
         let mut clean = true;
         let mut next_poll_ms = 30_000;
@@ -128,11 +135,11 @@ fn run() -> Result<(), String> {
                 Ok((ms, done)) => {
                     clean &= done;
                     next_poll_ms = next_poll_ms.min(ms);
-                    flush_outbox(&config, &mcp, &routes, &mut state, openmausbot::send);
+                    flush_outbox(&config, &mcp, &routes, &mut state, send);
                 }
                 Err(McpError::Unauthorized) => {
                     log!("T3 rejected the token (401)");
-                    alert_auth(&config, &routes, &mut state);
+                    alert_auth(&config, &routes, &mut state, send);
                     next_poll_ms = 60_000;
                     clean = false;
                     break;
@@ -147,7 +154,7 @@ fn run() -> Result<(), String> {
         if clean {
             match reconcile_gap(&mcp, &routes, &mut state, &mut attempts) {
                 Ok(()) => {}
-                Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state),
+                Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
                 Err(why) => log!("reconcile failed, will retry: {why}"),
             }
             if state.gap_from_ms.is_none() {
@@ -156,12 +163,22 @@ fn run() -> Result<(), String> {
         }
         match scan_cards(&mcp, &routes, &mut state, &mut attempts, &mut quiet) {
             Ok(()) => {}
-            Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state),
+            Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
             Err(why) => log!("card scan failed: {why}"),
         }
-        flush_held(&config, &mcp, &mut state);
-        flush_outbox(&config, &mcp, &routes, &mut state, openmausbot::send);
-        follow_up(&mcp, &mut state);
+        flush_held(&config, &mcp, &routes, &mut state);
+        flush_outbox(&config, &mcp, &routes, &mut state, send);
+        if !config.dry_run && routes.escalation.is_some() {
+            // A paused bot cannot consume even a wake still waiting for its bundle.
+            for queued in std::mem::take(&mut state.outbox) {
+                if bots.unavailable(&queued.wake.bot) {
+                    delivery_failed(&mut state, &queued, "destination unavailable");
+                } else {
+                    state.queue(queued);
+                }
+            }
+        }
+        follow_up(&config, &mcp, &routes, &mut state, &bots, send);
         report_days(&mut state);
         if !config.dry_run {
             let now = now_ms();
@@ -481,12 +498,11 @@ fn handle(
         _ => Snapshot::default(),
     };
     if let EventKind::InputResolved { request_id } = &event.kind {
-        for record in state
-            .wakes
-            .iter_mut()
-            .filter(|w| w.request_id.as_deref() == Some(request_id))
-        {
+        for record in state.wakes.iter_mut().filter(|w| {
+            w.thread_id == event.thread_id && w.request_id.as_deref() == Some(request_id)
+        }) {
             record.acted = Some(true);
+            record.recovery = None;
         }
     }
     let mut decision = decide(event, &snapshot, routes);
@@ -495,6 +511,12 @@ fn handle(
             match mcp.driver(&event.thread_id) {
                 Ok(driver) => snapshot.driver = driver,
                 Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
+                Err(why) if routes.escalation.is_some() => {
+                    log!(
+                        "thread={} driver unavailable, using project route: {why}",
+                        event.thread_id
+                    );
+                }
                 Err(why) => {
                     return Ok(give_up_or_retry(
                         state,
@@ -526,22 +548,21 @@ fn handle(
             driver.and_then(|d| d.conversation.as_deref()),
         );
     }
-    if state.already_sent(&wake.send_id) {
+    if state.already_sent(&wake.send_id) || state.covered_by_notice(&wake) {
+        log!("skip duplicate thread={} bot={}", wake.thread_id, wake.bot);
         return Ok(true);
     }
-    let (wake, notice) = match cap(state.wakes_for_thread_since(&wake.thread_id, now_ms() - HOUR_MS))
-    {
+    let limit = if wake.kind == WakeKind::Approval {
+        Cap::Send
+    } else {
+        cap(state.wakes_for_thread_since(&wake.thread_id, now_ms() - HOUR_MS))
+    };
+    let (wake, notice) = match limit {
         Cap::Send => (wake, false),
         Cap::NoticeOnly => {
-            let (send_id, text) = cap_notice(&wake.thread_id, now_ms() / HOUR_MS, &wake.text);
-            (
-                Wake {
-                    send_id,
-                    text,
-                    ..wake
-                },
-                true,
-            )
+            // The notice represents this stop. A replay must not become a held copy.
+            let text = cap_notice(&wake.thread_id, &wake.text);
+            (Wake { text, ..wake }, true)
         }
         Cap::Hold => {
             log!(
@@ -613,7 +634,36 @@ fn flush_outbox(
     state: &mut State,
     send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
 ) {
-    for mut batch in state.take_due(now_ms(), routes) {
+    // Older outboxes predate project IDs. Resolve those entries before applying new exclusions.
+    for mut q in std::mem::take(&mut state.outbox) {
+        if q.wake.kind != WakeKind::Approval
+            && q.wake.project_id.is_empty()
+            && !routes.ignore_projects.is_empty()
+        {
+            let Some(project) = mcp
+                .thread_state(&q.wake.thread_id)
+                .ok()
+                .and_then(|t| t.project_id)
+            else {
+                delivery_failed(state, &q, "unknown legacy project");
+                continue;
+            };
+            q.wake.project_id = project;
+        }
+        if q.wake.kind != WakeKind::Approval && routes.ignore_projects.contains(&q.wake.project_id)
+        {
+            log!(
+                "skip ignored project thread={} bot={}",
+                q.wake.thread_id,
+                q.wake.bot
+            );
+            continue;
+        }
+        state.queue(q);
+    }
+    let mut due = state.take_due(now_ms(), routes);
+    // The cursor already covers every batch. Keep them all on disk at every send boundary.
+    for batch in &mut due {
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
             let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
             match ids.as_slice() {
@@ -621,9 +671,25 @@ fn flush_outbox(
                 _ => bundle_send_id(&ids),
             }
         });
+        for queued in batch {
+            queued.sent_as = Some(send_id.clone());
+            state.outbox.push(queued.clone());
+        }
+    }
+    for batch in due {
+        let send_id = batch[0].sent_as.clone().expect("assigned before flush");
         let texts: Vec<&str> = batch.iter().map(|q| q.wake.text.as_str()).collect();
         let text = bundle_text(&texts);
         let first = batch[0].wake.clone();
+        if !config.dry_run
+            && let Err(why) = state.save(&config.state_path, now_ms())
+        {
+            log!("cannot save state before send bot={}: {why}", first.bot);
+            return;
+        }
+        state
+            .outbox
+            .retain(|q| q.sent_as.as_ref() != Some(&send_id));
         if config.dry_run {
             let target = Target::pick(
                 state,
@@ -640,16 +706,6 @@ fn flush_outbox(
             );
             continue;
         }
-        for queued in &mut batch {
-            queued.sent_as = Some(send_id.clone());
-        }
-        state.outbox.extend(batch.iter().cloned());
-        if let Err(why) = state.save(&config.state_path, now_ms()) {
-            log!("cannot save state: {why}");
-        }
-        state
-            .outbox
-            .retain(|q| q.sent_as.as_deref() != Some(send_id.as_str()));
         let sent = deliver(
             state,
             routes.fresh_for(&first.bot),
@@ -677,19 +733,17 @@ fn flush_outbox(
                         sent_ms - queued.event_ms,
                         batch.len()
                     );
-                    state.add_wake(record(
-                        wake,
-                        wake.send_id.clone(),
-                        queued.event_ms,
-                        sent_ms,
-                        queued.notice,
-                    ));
+                    state.add_wake(record(queued, sent_ms, None));
                 }
             }
             Err(why) => {
                 log!("send bot={} wakes={} failed: {why}", first.bot, batch.len());
-                for queued in &mut batch {
+                for mut queued in batch {
                     queued.attempts += 1;
+                    if routes.escalation.is_some() || queued.wake.kind == WakeKind::Approval {
+                        delivery_failed(state, &queued, "delivery failed");
+                        continue;
+                    }
                     if queued.attempts >= FALLBACK_AFTER
                         && cli::refused(&why)
                         && routes.fall_back(&mut queued.wake)
@@ -701,26 +755,20 @@ fn flush_outbox(
                         );
                         queued.attempts = 0;
                     }
+                    if queued.attempts >= MAX_ATTEMPTS {
+                        delivery_failed(state, &queued, "delivery exhausted");
+                    } else {
+                        state.queue(queued);
+                    }
                 }
-                let (dead, retry): (Vec<_>, Vec<_>) =
-                    batch.into_iter().partition(|q| q.attempts >= MAX_ATTEMPTS);
-                for queued in dead {
-                    log!(
-                        "giving up on wake kind={} thread={}",
-                        queued.wake.kind.as_str(),
-                        queued.wake.thread_id
-                    );
-                    state.count_today(now_ms()).send_failed += 1;
-                }
-                state.outbox.extend(retry);
             }
         }
     }
 }
 
-const HELD_GIVE_UP_MS: i64 = 4 * HOUR_MS;
+const MAX_OVERDUE_MS: i64 = 4 * HOUR_MS;
 
-fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
+fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
     if config.dry_run {
         return;
     }
@@ -728,9 +776,26 @@ fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
     for held in state.take_due_held(now - HOUR_MS) {
         let wake = &held.wake;
         let kind = wake.kind.as_str();
-        if now - held.event_ms > HELD_GIVE_UP_MS {
-            log!("cap thread={} gave up on held {kind}", wake.thread_id);
-            state.count_today(now).send_failed += 1;
+        if wake.kind != WakeKind::Approval && routes.ignore_projects.contains(&wake.project_id) {
+            log!(
+                "cap thread={} bot={} ignored held {kind}",
+                wake.thread_id,
+                wake.bot
+            );
+            continue;
+        }
+        if now - held.event_ms > MAX_OVERDUE_MS {
+            delivery_failed(
+                state,
+                &Queued {
+                    wake: held.wake,
+                    event_ms: held.event_ms,
+                    notice: false,
+                    attempts: 0,
+                    sent_as: None,
+                },
+                "held wake expired",
+            );
             continue;
         }
         let thread = match mcp.thread_state(&wake.thread_id) {
@@ -757,7 +822,14 @@ fn flush_held(config: &Config, mcp: &Mcp, state: &mut State) {
                     continue;
                 }
             },
-            _ => held_still_stands(wake, thread.run_count, thread.pending_request_count),
+            _ => {
+                held_still_stands(wake, thread.run_count, thread.pending_request_count)
+                    && !wake
+                        .run_id
+                        .as_ref()
+                        .zip(thread.latest_run_id.as_ref())
+                        .is_some_and(|(run, latest)| run != latest)
+            }
         };
         if !stands {
             log!("cap thread={} dropped stale held {kind}", wake.thread_id);
@@ -797,21 +869,61 @@ fn give_up_or_retry(
     true
 }
 
-fn record(wake: &Wake, send_id: String, event_ms: i64, sent_ms: i64, notice: bool) -> WakeRecord {
+fn delivery_failed(state: &mut State, queued: &Queued, reason: &str) {
+    let now = now_ms();
+    log!(
+        "delivery failed kind={} thread={} bot={} reason={reason}",
+        queued.wake.kind.as_str(),
+        queued.wake.thread_id,
+        queued.wake.bot
+    );
+    state.count_today(now).send_failed += 1;
+    state.add_wake(record(queued, now, Some(reason)));
+}
+
+fn record(queued: &Queued, sent_ms: i64, failure: Option<&str>) -> WakeRecord {
+    let Queued {
+        wake,
+        notice,
+        event_ms,
+        ..
+    } = queued;
+    let recovery = (failure.is_some()
+        || (wake.kind != WakeKind::Approval && (*notice || wake.kind == WakeKind::Failed)))
+        .then(|| Recovery {
+            project_id: wake.project_id.clone(),
+            run_id: wake.run_id.clone(),
+            conversation: wake.conversation.clone(),
+            retries: 0,
+            next_ms: sent_ms + FOLLOWUP_MS,
+            phase: match failure {
+                Some(why)
+                    if wake.kind == WakeKind::Approval
+                        || wake.project_id.is_empty()
+                        || sent_ms - event_ms > MAX_OVERDUE_MS =>
+                {
+                    Phase::Unresolved(why.into())
+                }
+                Some(why) => Phase::Escalate(why.into()),
+                None => Phase::Waiting,
+            },
+        });
     WakeRecord {
-        send_id,
+        send_id: wake.send_id.clone(),
         thread_id: wake.thread_id.clone(),
-        kind: if notice { "cap" } else { wake.kind.as_str() }.to_owned(),
+        kind: if *notice { "cap" } else { wake.kind.as_str() }.to_owned(),
         bot: wake.bot.clone(),
         run_ordinal: wake
             .run_id
             .as_deref()
             .and_then(|r| decide::run_ordinal(r).parse().ok()),
         request_id: wake.request_id.clone(),
-        event_ms,
+        event_ms: *event_ms,
         sent_ms,
-        notice,
-        acted: notice.then_some(false),
+        notice: *notice,
+        acted: failure.map(|_| false),
+        undelivered: failure.is_some(),
+        recovery,
     }
 }
 
@@ -947,9 +1059,19 @@ fn new_title(mcp: &Mcp, thread_id: &str) -> String {
     }
 }
 
-fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
+fn alert_auth(
+    config: &Config,
+    routes: &Routes,
+    state: &mut State,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+) {
     let today = day_of(now_ms());
-    let Some(bot) = routes.approval.as_ref().or(routes.default.as_ref()) else {
+    let Some(bot) = routes
+        .escalation
+        .as_ref()
+        .or(routes.approval.as_ref())
+        .or(routes.default.as_ref())
+    else {
         return;
     };
     if config.dry_run || state.last_auth_alert_day.as_deref() == Some(&today) {
@@ -964,39 +1086,239 @@ fn alert_auth(config: &Config, routes: &Routes, state: &mut State) {
         "t3-wake",
         None,
         || "T3: t3-wake alerts".to_owned(),
-        |task| openmausbot::send(bot, task, &id, text),
+        |task| send(bot, task, &id, text),
     );
+    state.last_auth_alert_day = Some(today);
     match sent {
-        Ok(_) => state.last_auth_alert_day = Some(today),
-        Err(why) => log!("auth alert not sent: {why}"),
+        Ok(_) => {
+            log!("auth alert sent bot={bot}");
+            state.failed_auth_alert = None;
+        }
+        Err(why) => {
+            log!("auth alert bot={bot} not sent: {why}");
+            state.failed_auth_alert = Some(bot.clone());
+            state.count_today(now_ms()).send_failed += 1;
+        }
     }
 }
 
-fn follow_up(mcp: &Mcp, state: &mut State) {
-    let now = now_ms();
-    for record in state
-        .wakes
-        .iter_mut()
-        .filter(|w| w.acted.is_none() && now - w.sent_ms >= FOLLOWUP_MS)
-    {
-        match mcp.thread_state(&record.thread_id) {
-            Ok(thread) => {
-                let moved_on = thread.settled
-                    || thread.archived
-                    || match (record.run_ordinal, &record.request_id) {
-                        (Some(ordinal), _) => thread.run_count > ordinal,
-                        (None, Some(_)) => thread.pending_request_count == 0,
-                        (None, None) => false,
-                    };
-                record.acted = Some(moved_on);
+impl Recovery {
+    fn due(&self, now: i64, unavailable: bool) -> Option<Phase> {
+        match &self.phase {
+            Phase::Escalated(_) | Phase::Unresolved(_) => None,
+            _ if now - self.next_ms > MAX_OVERDUE_MS => {
+                Some(Phase::Unresolved("expired before follow-up".into()))
             }
-            Err(why) if now - record.sent_ms > 4 * HOUR_MS => {
-                log!("follow-up for {} abandoned: {why}", record.send_id);
-                record.acted = Some(false);
-            }
-            Err(why) => log!("follow-up for {} will retry: {why}", record.send_id),
+            _ if unavailable => Some(Phase::Escalate("destination unavailable".into())),
+            Phase::Escalate(_) => Some(self.phase.clone()),
+            Phase::Waiting if now < self.next_ms => None,
+            Phase::Waiting if self.retries < 2 => Some(Phase::Waiting),
+            Phase::Waiting => Some(Phase::Escalate("no action after two retries".into())),
         }
     }
+}
+
+fn acted(mcp: &Mcp, record: &WakeRecord) -> Result<bool, McpError> {
+    let thread = mcp.thread_state(&record.thread_id)?;
+    if thread.archived || thread.settled {
+        return Ok(true);
+    }
+    if let Some(request) = &record.request_id {
+        if decide::is_card_request(request) {
+            return Ok(!mcp
+                .waiting_cards(&record.thread_id)?
+                .iter()
+                .any(|c| &c.item_id == request));
+        }
+        if thread.pending_request_count == 0 {
+            return Ok(true);
+        }
+        return Ok(record.recovery.is_some()
+            && !mcp
+                .waiting_requests(&record.thread_id)?
+                .iter()
+                .any(|r| &r.request_id == request));
+    }
+    let run = record.recovery.as_ref().and_then(|r| r.run_id.as_deref());
+    Ok(thread.active_run_id.is_some()
+        || record
+            .run_ordinal
+            .is_some_and(|ordinal| thread.run_count > ordinal)
+        || run
+            .zip(thread.latest_run_id.as_deref())
+            .is_some_and(|(id, latest)| id != latest))
+}
+
+fn follow_up(
+    config: &Config,
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    bots: &Directory,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+) {
+    if config.dry_run {
+        return;
+    }
+    let now = now_ms();
+    for index in 0..state.wakes.len() {
+        let w = &mut state.wakes[index];
+        // Old records only contribute to the daily measure. Never backfill retries from acted=false.
+        let phase = match &w.recovery {
+            None if w.acted.is_none() && now - w.sent_ms >= FOLLOWUP_MS => None,
+            Some(r) if matches!(r.phase, Phase::Waiting | Phase::Escalate(_)) => {
+                if routes.ignore_projects.contains(&r.project_id) || w.acted == Some(true) {
+                    log!(
+                        "recovery skipped thread={} bot={} ignored or resolved",
+                        w.thread_id,
+                        w.bot
+                    );
+                    w.recovery = None;
+                    continue;
+                }
+                let unavailable = routes.escalation.is_some() && bots.unavailable(&w.bot);
+                let Some(step) = r.due(now, unavailable) else {
+                    continue;
+                };
+                Some(step)
+            }
+            _ => continue,
+        };
+        match acted(mcp, w) {
+            Ok(true) => {
+                log!("follow-up thread={} bot={} acted", w.thread_id, w.bot);
+                w.acted = Some(true);
+                w.recovery = None;
+                continue;
+            }
+            Ok(false) => {}
+            Err(why) => {
+                log!(
+                    "follow-up thread={} bot={} unreadable: {why}",
+                    w.thread_id,
+                    w.bot
+                );
+                // Only an actual delivery failure overrides an unknown action state.
+                if w.recovery.is_some()
+                    && !w.undelivered
+                    && !matches!(phase, Some(Phase::Unresolved(_)))
+                    && !(routes.escalation.is_some() && bots.unavailable(&w.bot))
+                {
+                    continue;
+                }
+                if phase.is_none() && now - w.sent_ms < MAX_OVERDUE_MS {
+                    continue;
+                }
+            }
+        }
+        w.acted = Some(false);
+        if let Some(phase) = phase {
+            recover(config, routes, state, index, phase, bots, &send);
+        }
+    }
+}
+
+fn recover(
+    config: &Config,
+    routes: &Routes,
+    state: &mut State,
+    index: usize,
+    mut phase: Phase,
+    bots: &Directory,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+) {
+    let w = state.wakes[index].clone();
+    let mut r = w.recovery.expect("only tracked stops recover");
+    // A retry error can advance directly to escalation. An escalation is always terminal.
+    loop {
+        let (bot, stage, conversation, reason) = match &phase {
+            Phase::Waiting => (
+                w.bot.as_str(),
+                format!("retry-{}", r.retries + 1),
+                r.conversation.as_deref(),
+                "no action observed",
+            ),
+            Phase::Escalate(reason) => {
+                let Some(bot) = routes
+                    .escalation
+                    .as_deref()
+                    .filter(|b| !b.trim().is_empty() && !bots.same_bot(&w.bot, b))
+                else {
+                    phase = Phase::Unresolved(format!("{reason}, no distinct escalation bot"));
+                    break;
+                };
+                (bot, "escalation".to_owned(), None, reason.as_str())
+            }
+            _ => break,
+        };
+        // A crash repeats the same stage ID. No recovery send creates another wake record.
+        r.phase = phase.clone();
+        state.wakes[index].recovery = Some(r.clone());
+        if let Err(why) = state.checkpoint(&config.state_path) {
+            log!(
+                "cannot save recovery thread={} bot={bot}: {why}",
+                w.thread_id
+            );
+            return;
+        }
+        let id = format!("{}-{stage}", w.send_id);
+        let run = w
+            .run_ordinal
+            .map(|n| format!(" run {n}"))
+            .unwrap_or_default();
+        let text = format!(
+            "[t3-wake] {stage} for {} on thread {}{run} ({reason}). Check the current stop. Preserve model and effort locks. Report a blocked provider without switching models.",
+            w.kind,
+            w.thread_id.lines().next().unwrap_or_default()
+        );
+        let sent = deliver(
+            state,
+            routes.fresh_for(bot),
+            bot,
+            &w.thread_id,
+            conversation,
+            || "T3: wake recovery".into(),
+            |task| send(bot, task, &id, &text),
+        );
+        match sent {
+            Ok(_) => {
+                log!(
+                    "recovery sent kind={} thread={} bot={bot} stage={stage}",
+                    w.kind,
+                    w.thread_id
+                );
+                if phase == Phase::Waiting {
+                    r.retries += 1;
+                    r.next_ms = now_ms() + FOLLOWUP_MS;
+                } else {
+                    phase = Phase::Escalated(bot.into());
+                }
+                break;
+            }
+            Err(why) => {
+                log!(
+                    "recovery failed thread={} bot={bot} stage={stage}: {why}",
+                    w.thread_id
+                );
+                state.count_today(now_ms()).send_failed += 1;
+                if phase == Phase::Waiting {
+                    phase = Phase::Escalate("retry delivery failed".into());
+                } else {
+                    phase = Phase::Unresolved(format!("escalation to {bot} failed"));
+                    break;
+                }
+            }
+        }
+    }
+    if let Phase::Unresolved(why) = &phase {
+        log!(
+            "recovery unresolved thread={} bot={}: {why}",
+            w.thread_id,
+            w.bot
+        );
+    }
+    r.phase = phase;
+    state.wakes[index].recovery = Some(r);
 }
 
 fn report_days(state: &mut State) {
@@ -1382,20 +1704,144 @@ mod tests {
         assert!((0..10).any(|_| fail()));
     }
 
-    #[test]
-    fn a_message_is_on_disk_before_it_is_sent_and_a_drivers_conversation_is_never_stored() {
-        let dir = env::temp_dir().join(format!("t3-wake-flush-{}", std::process::id()));
-        let config = Config {
+    fn scratch(label: &str) -> Config {
+        let dir = env::temp_dir().join(format!("t3-wake-{label}-{}", std::process::id()));
+        Config {
             config_dir: dir.clone(),
             state_path: dir.join("state.json"),
             heartbeat_path: dir.join("heartbeat"),
             url: String::new(),
             dry_run: false,
             once: true,
+        }
+    }
+
+    #[test]
+    fn failed_and_cap_recover_once_per_boundary_even_after_restart() {
+        let config = scratch("recover");
+        let routes = Routes {
+            escalation: Some("bot-alert".into()),
+            ..routes()
         };
+        let bots = Directory::fixture();
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let mut event = settled("stop", "t-1", 3);
+        event.kind = EventKind::RunSettled {
+            run_id: RUN.into(),
+            outcome: Outcome::Failed,
+        };
+        let Decision::Wake(wake) = decide(&event, &Snapshot::default(), &routes) else {
+            panic!()
+        };
+        for notice in [false, true] {
+            let queued = Queued {
+                wake: wake.clone(),
+                event_ms: 0,
+                notice,
+                attempts: 0,
+                sent_as: None,
+            };
+            let mut state = State::default();
+            state.add_wake(record(&queued, now_ms() - FOLLOWUP_MS, None));
+            let ids = std::cell::RefCell::new(Vec::new());
+            let send = |bot: &str, _: Task, id: &str, _: &str| {
+                ids.borrow_mut().push((bot.to_owned(), id.to_owned()));
+                Ok("conv".into())
+            };
+            for (step, bot) in ["bot-default", "bot-default", "bot-alert"]
+                .into_iter()
+                .enumerate()
+            {
+                let r = state.wakes[0].recovery.as_mut().unwrap();
+                assert_eq!(r.due(r.next_ms - 1, false), None);
+                assert!(r.due(r.next_ms, false).is_some());
+                assert!(matches!(r.due(0, true), Some(Phase::Escalate(_))));
+                r.next_ms = now_ms();
+                let before = now_ms();
+                follow_up(&config, &mcp, &routes, &mut state, &bots, send);
+                if step < 2 {
+                    let next = state.wakes[0].recovery.as_ref().unwrap().next_ms;
+                    assert!((before + FOLLOWUP_MS..=now_ms() + FOLLOWUP_MS).contains(&next));
+                }
+                assert_eq!(ids.borrow().len(), step + 1);
+                assert_eq!(ids.borrow()[step].0, bot);
+                // Simulate a crash after the CLI accepted the message, before saving its result.
+                let mut replay = State::load(&config.state_path).unwrap();
+                follow_up(&config, &mcp, &routes, &mut replay, &bots, |_, _, id, _| {
+                    assert_eq!(id, ids.borrow()[step].1);
+                    Ok("conv".into())
+                });
+                state.save(&config.state_path, now_ms()).unwrap();
+                state = State::load(&config.state_path).unwrap();
+                follow_up(&config, &mcp, &routes, &mut state, &bots, send);
+                assert_eq!(ids.borrow().len(), step + 1);
+            }
+            assert_eq!(
+                ids.into_inner()
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                3
+            );
+            assert_eq!(state.wakes.len(), 1);
+            let r = state.wakes[0].recovery.as_ref().unwrap();
+            assert_eq!(r.retries, 2);
+            assert_eq!(r.due(r.next_ms + FOLLOWUP_MS, true), None);
+        }
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_escalation_is_durable_and_never_uses_the_approval_route() {
+        let config = scratch("unresolved");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let routes = Routes {
+            escalation: Some("bot-alert".into()),
+            approval: Some("bot-approval".into()),
+            ..routes()
+        };
+        let mut state = State::default();
+        let mut event = settled("stop", "t-1", 3);
+        event.occurred_at_ms = now_ms() - store::BUNDLE_MS;
+        event.kind = EventKind::RunSettled {
+            run_id: RUN.into(),
+            outcome: Outcome::Failed,
+        };
+        handle(&mcp, &routes, &mut state, &mut HashMap::new(), &event).unwrap();
+        flush_outbox(&config, &mcp, &routes, &mut state, |bot, _, _, _| {
+            assert_eq!(bot, "bot-default");
+            Err("timeout".into())
+        });
+        let bots = Directory::fixture();
+        let called = std::cell::Cell::new(false);
+        follow_up(&config, &mcp, &routes, &mut state, &bots, |bot, _, _, _| {
+            assert_eq!(bot, "bot-alert");
+            assert!(!called.replace(true));
+            Err("timeout".into())
+        });
+        assert!(called.get());
+        state
+            .save(&config.state_path, now_ms() + 10 * 86_400_000)
+            .unwrap();
+        let mut state = State::load(&config.state_path).unwrap();
+        assert!(matches!(
+            state.wakes[0].recovery.as_ref().unwrap().phase,
+            Phase::Unresolved(_)
+        ));
+        follow_up(&config, &mcp, &routes, &mut state, &bots, |_, _, _, _| {
+            panic!("terminal")
+        });
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn a_message_is_on_disk_before_it_is_sent_and_a_drivers_conversation_is_never_stored() {
+        let config = scratch("flush");
         let mut state = State::default();
         state.queue(Queued {
             wake: Wake {
+                project_id: "p-1".into(),
                 bot: "bot-b".into(),
                 via: Some(Via::Driver),
                 kind: WakeKind::Question,
@@ -1424,6 +1870,6 @@ mod tests {
         });
         assert_eq!(state.wakes.len(), 1);
         assert!(state.conversations.is_empty());
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(config.config_dir).unwrap();
     }
 }

@@ -56,6 +56,9 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, Stri
     if status.success() {
         return Ok(stdout);
     }
+    if program == "openmausbot" {
+        return Err(format!("{program}{EXITED}{status}"));
+    }
     Err(format!(
         "{program}{EXITED}{status}: {}",
         stderr.trim().lines().next().unwrap_or("")

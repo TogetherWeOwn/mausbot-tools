@@ -33,6 +33,9 @@ fn args<'a>(bot: &'a str, task: Task<'a>, send_id: &'a str, text: &'a str) -> Ve
 fn conversation_id(stdout: &str) -> Result<String, String> {
     let reply: Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("openmausbot printed no JSON: {e}"))?;
+    if reply.get("success") == Some(&Value::Bool(false)) {
+        return Err("openmausbot refused the message".into());
+    }
     reply
         .get("taskId")
         .and_then(Value::as_str)
@@ -53,9 +56,100 @@ pub fn send(bot: &str, task: Task, send_id: &str, text: &str) -> Result<String, 
     conversation_id(&stdout)
 }
 
+#[derive(serde::Deserialize)]
+struct Bot {
+    id: String,
+    name: String,
+    state: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Status {
+    #[serde(rename = "pausedKnown")]
+    paused_known: Option<bool>,
+    bots: Vec<Bot>,
+}
+
+impl Status {
+    fn find(&self, target: &str) -> Option<&Bot> {
+        if let Some(bot) = self.bots.iter().find(|b| b.id == target) {
+            return Some(bot);
+        }
+        let mut named = self
+            .bots
+            .iter()
+            .filter(|b| b.name.eq_ignore_ascii_case(target));
+        let bot = named.next()?;
+        named.next().is_none().then_some(bot)
+    }
+}
+
+/// One lazy, read-only snapshot per tick. A failed probe says nothing about a specific bot.
+#[derive(Default)]
+pub struct Directory(std::cell::OnceCell<Option<Status>>);
+
+impl Directory {
+    #[cfg(test)]
+    pub fn fixture() -> Self {
+        let status = serde_json::from_str(
+            r#"{"bots":[
+            {"id":"bot-default","name":"lead","state":"idle"},
+            {"id":"bot-alert","name":"alert","state":"idle"},
+            {"id":"bot-paused","name":"paused","state":"paused"}
+        ]}"#,
+        )
+        .unwrap();
+        Self(std::cell::OnceCell::from(Some(status)))
+    }
+
+    fn status(&self) -> Option<&Status> {
+        self.0
+            .get_or_init(|| {
+                let status: Option<Status> = cli::run(
+                    "openmausbot",
+                    &["status", "--json"],
+                    Duration::from_secs(10),
+                )
+                .ok()
+                .and_then(|output| serde_json::from_str(&output).ok());
+                if status
+                    .as_ref()
+                    .is_none_or(|s| s.paused_known == Some(false))
+                {
+                    eprintln!("t3-wake: bot pause status unavailable, checking send results");
+                }
+                status
+            })
+            .as_ref()
+    }
+
+    pub fn unavailable(&self, target: &str) -> bool {
+        self.status().is_some_and(|s| {
+            s.find(target)
+                .is_none_or(|b| matches!(b.state.as_str(), "paused" | "failed" | "unavailable"))
+        })
+    }
+
+    pub fn same_bot(&self, a: &str, b: &str) -> bool {
+        a.eq_ignore_ascii_case(b)
+            || self
+                .status()
+                .is_some_and(|s| s.find(a).zip(s.find(b)).is_some_and(|(x, y)| x.id == y.id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_status_resolves_names_ids_and_unavailable_targets() {
+        let bots = Directory::fixture();
+        assert!(bots.same_bot("LEAD", "bot-default"));
+        assert!(!bots.unavailable("lead"));
+        assert!(bots.unavailable("bot-paused"));
+        assert!(bots.unavailable("missing"));
+    }
 
     #[test]
     fn an_existing_conversation_is_named_by_id_and_a_new_one_by_title() {

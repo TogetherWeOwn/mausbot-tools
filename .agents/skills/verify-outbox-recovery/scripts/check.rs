@@ -9,6 +9,7 @@ fn questions(destinations: &[&str]) -> State {
     for (i, &conversation) in destinations.iter().enumerate() {
         state.queue(Queued {
             wake: Wake {
+                project_id: "p-1".into(),
                 kind: WakeKind::Question,
                 bot: "bot-driver".into(),
                 via: Some(Via::Driver),
