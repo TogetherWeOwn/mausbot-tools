@@ -1,10 +1,12 @@
 const fs = require("node:fs");
 
 const RELEASE_VERSION_FILES = [
-  { path: "crates/t3-wake/Cargo.toml", kind: "cargo-toml" },
-  { path: "Cargo.lock", kind: "lock-package", name: "t3-wake" },
-  { path: "crates/omb-doctor/Cargo.toml", kind: "cargo-toml" },
-  { path: "Cargo.lock", kind: "lock-package", name: "omb-doctor" },
+  {"path": "crates/t3-wake/Cargo.toml", "kind": "cargo-toml"},
+  {"path": "Cargo.lock", "kind": "lock-package", "name": "t3-wake"},
+  {"path": "crates/omb-board/Cargo.toml", "kind": "cargo-toml"},
+  {"path": "Cargo.lock", "kind": "lock-package", "name": "omb-board"},
+  {"path": "crates/omb-doctor/Cargo.toml", "kind": "cargo-toml"},
+  {"path": "Cargo.lock", "kind": "lock-package", "name": "omb-doctor"},
 ];
 const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/;
 
