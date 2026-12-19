@@ -1,0 +1,16 @@
+[package]
+name = "omb-board"
+version = "0.1.0"
+description = "Read the live engineering queue and verify GitHub Project status changes."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

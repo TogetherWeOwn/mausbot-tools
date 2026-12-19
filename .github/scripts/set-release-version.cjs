@@ -1,6 +1,11 @@
 const fs = require("node:fs");
 
-const RELEASE_VERSION_FILES = [{"path": "crates/t3-wake/Cargo.toml", "kind": "cargo-toml"}, {"path": "Cargo.lock", "kind": "lock-package", "name": "t3-wake"}];
+const RELEASE_VERSION_FILES = [
+  {"path": "crates/t3-wake/Cargo.toml", "kind": "cargo-toml"},
+  {"path": "Cargo.lock", "kind": "lock-package", "name": "t3-wake"},
+  {"path": "crates/omb-board/Cargo.toml", "kind": "cargo-toml"},
+  {"path": "Cargo.lock", "kind": "lock-package", "name": "omb-board"},
+];
 const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$/;
 
 function replaceOnce(source, pattern, replacement, what) {
