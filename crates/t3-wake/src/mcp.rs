@@ -4,9 +4,10 @@
 //! request carries the revision in a header and in `_meta`, plus an `Mcp-Method` header, and an
 //! `Mcp-Name` header for calls that name a target.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::clock::parse_iso_ms;
@@ -19,6 +20,7 @@ const PROTOCOL: &str = "2026-07-28";
 
 #[derive(Debug)]
 pub enum McpError {
+    Deferred,
     Unauthorized,
     Failed(String),
 }
@@ -26,6 +28,7 @@ pub enum McpError {
 impl std::fmt::Display for McpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            McpError::Deferred => write!(f, "activity scan will resume next tick"),
             McpError::Unauthorized => write!(f, "T3 rejected the token (401)"),
             McpError::Failed(why) => write!(f, "{why}"),
         }
@@ -70,6 +73,7 @@ pub struct ListedThread {
     pub status: String,
     pub latest_run_id: Option<String>,
     pub updated_ms: i64,
+    pub item_count: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,13 +207,13 @@ impl Mcp {
     fn pending(
         &self,
         thread_id: &str,
-        target: Option<&str>,
+        scans: &mut Activity,
+        query: Query,
         limit: usize,
-        chars: usize,
     ) -> Result<Pending, McpError> {
-        read_pending(target, |before| {
+        scans.pending(thread_id, query, |before| {
             let mut args = json!({"threadId": thread_id, "view": "activity", "limit": if before.is_none() { limit } else { 100 },
-                "maxCharsPerItem": chars, "runLimit": 1});
+                "maxCharsPerItem": 1_000, "runLimit": 1});
             if let Some(pos) = before {
                 args["beforePosition"] = json!(pos);
             }
@@ -220,10 +224,11 @@ impl Mcp {
     pub fn request(
         &self,
         thread_id: &str,
+        scans: &mut Activity,
         request_id: &str,
         kind: &InputKind,
     ) -> Result<(String, Option<String>), McpError> {
-        let pending = self.pending(thread_id, Some(request_id), 20, 1_000)?;
+        let pending = self.pending(thread_id, scans, Query::Exact(request_id), 20)?;
         let text = pending.items.first().and_then(|item| match kind {
             InputKind::Approval if item_is(item, "approval_request") => item_text(item),
             InputKind::UserInput if item_is(item, "user_input_request") => {
@@ -234,8 +239,16 @@ impl Mcp {
         Ok((pending.title, text))
     }
 
-    pub fn still_waiting(&self, thread_id: &str, id: &str) -> Result<bool, McpError> {
-        Ok(!self.pending(thread_id, Some(id), 10, 1)?.items.is_empty())
+    pub fn still_waiting(
+        &self,
+        thread_id: &str,
+        scans: &mut Activity,
+        id: &str,
+    ) -> Result<bool, McpError> {
+        Ok(!self
+            .pending(thread_id, scans, Query::Exact(id), 10)?
+            .items
+            .is_empty())
     }
 
     /// Live statuses take T3's fast path, so this stays cheap to call every tick.
@@ -294,16 +307,22 @@ impl Mcp {
         Ok(parse_run_settled_ms(&page, run_id))
     }
 
-    pub fn waiting_requests(&self, thread_id: &str) -> Result<Vec<WaitingRequest>, McpError> {
-        Ok(parse_waiting_requests(
-            &self.pending(thread_id, None, 20, 1)?.items,
-        ))
+    pub fn waiting_requests(
+        &self,
+        thread_id: &str,
+        scans: &mut Activity,
+    ) -> Result<(Vec<WaitingRequest>, bool), McpError> {
+        let pending = self.pending(thread_id, scans, Query::Requests, 20)?;
+        Ok((parse_waiting_requests(&pending.items), pending.complete))
     }
 
-    pub fn waiting_cards(&self, thread_id: &str) -> Result<Vec<Card>, McpError> {
-        Ok(parse_waiting_cards(
-            &self.pending(thread_id, None, 10, 200)?.items,
-        ))
+    pub fn waiting_cards(
+        &self,
+        thread_id: &str,
+        scans: &mut Activity,
+    ) -> Result<(Vec<Card>, bool), McpError> {
+        let pending = self.pending(thread_id, scans, Query::Cards, 10)?;
+        Ok((parse_waiting_cards(&pending.items), pending.complete))
     }
 
     pub fn pull_requests(&self, thread_id: &str) -> Result<Vec<PullRequest>, McpError> {
@@ -530,6 +549,7 @@ fn parse_listed_threads(page: &Value) -> Vec<ListedThread> {
                 status: text("status")?,
                 latest_run_id: text("latestRunId"),
                 updated_ms: parse_iso_ms(&text("updatedAt")?)?,
+                item_count: thread["itemCount"].as_u64(),
             })
         })
         .collect()
@@ -580,8 +600,8 @@ fn request_id_of(item_id: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[derive(Default)]
 struct Pending {
+    complete: bool,
     title: String,
     items: Vec<Value>,
 }
@@ -597,6 +617,9 @@ fn activity_page(page: &Value, before: Option<i64>) -> Result<(&[Value], Option<
         Some(n) => Some(n.as_i64().ok_or_else(incomplete)?),
         None => None,
     };
+    if before.zip(count).is_some_and(|(cursor, n)| cursor > n) {
+        return Err(incomplete());
+    }
     let Some(last) = items.last() else {
         if before.is_some()
             || count.is_some_and(|n| n != 0)
@@ -632,23 +655,178 @@ fn activity_page(page: &Value, before: Option<i64>) -> Result<(&[Value], Option<
     }
 }
 
-// Activity pages arrive newest first, with items oldest first within a page.
-// A newer resolution must hide an older waiting copy of the same request.
-fn read_pending(
-    target: Option<&str>,
-    mut read: impl FnMut(Option<i64>) -> Result<Value, McpError>,
-) -> Result<Pending, McpError> {
-    let incomplete = || McpError::Failed("incomplete activity page".into());
-    let mut pending = Pending::default();
-    let mut seen = HashSet::new();
-    let mut before = None;
-    for _ in 0..100 {
-        let page = read(before)?;
-        if before.is_none() {
-            pending.title = title_of(&page);
+// Only positions and IDs survive a restart. Re-read waiting items before using
+// them, both for their current status and to avoid saving private activity text.
+const PAGES_PER_THREAD: usize = 8;
+const PAGES_PER_TICK: usize = 64;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Activity {
+    scans: HashMap<String, Scan>,
+    deferred: VecDeque<String>,
+    #[serde(skip)]
+    pages: usize,
+    #[serde(skip)]
+    reserved: HashSet<String>,
+}
+
+impl Activity {
+    pub fn begin_tick(&mut self) {
+        self.pages = 0;
+        self.reserved.clear();
+        // Leave half the budget available for new work. Rotate deferred
+        // threads so even a long list in a fixed order makes progress.
+        for _ in 0..PAGES_PER_TICK / PAGES_PER_THREAD / 2 {
+            if let Some(id) = self.deferred.pop_front() {
+                self.reserved.insert(id);
+            }
         }
-        let (items, earlier) = activity_page(&page, before)?;
-        for item in items.iter().rev() {
+        for scan in self.scans.values_mut() {
+            scan.tick = Tick::default();
+        }
+    }
+
+    pub fn end_tick(&mut self) {
+        self.scans.retain(|_, scan| scan.tick.used);
+        self.deferred.retain(|id| self.scans.contains_key(id));
+    }
+
+    pub fn cards_due(&mut self, thread: &LiveThread) -> bool {
+        let scan = self.scans.entry(thread.thread_id.clone()).or_default();
+        scan.tick.used = true;
+        scan.cards_read != Some(thread.item_count)
+    }
+
+    pub fn cards_done(&mut self, thread: &LiveThread, complete: bool) {
+        if let Some(scan) = self.scans.get_mut(&thread.thread_id) {
+            scan.finish_batch(true, complete);
+            if complete {
+                scan.cards_read = scan.ranges.last().map(|r| r.end as u64);
+            }
+        }
+    }
+
+    // A gap can span more waiting threads than one tick can visit. Remember
+    // completed threads until their listing changes or a new gap begins.
+    pub fn requests_due(&mut self, thread: &ListedThread, from: i64) -> bool {
+        let scan = self.scans.entry(thread.thread_id.clone()).or_default();
+        scan.tick.used = true;
+        if scan.requests_read == Some((from, thread.updated_ms, thread.item_count)) {
+            return false;
+        }
+        // Extend an append in the same gap. Otherwise invalidate a finished
+        // pass before reading, even if the old count returns after an error.
+        if let Some((gap, _, count)) = scan.requests_read.take()
+            && scan.tick.pages == 0
+            && (gap != from
+                || count
+                    .zip(thread.item_count)
+                    .is_none_or(|(old, new)| old >= new))
+        {
+            scan.reset();
+        }
+        true
+    }
+
+    pub fn requests_done(&mut self, thread: &ListedThread, from: i64, complete: bool) {
+        if let Some(scan) = self.scans.get_mut(&thread.thread_id) {
+            scan.finish_batch(false, complete);
+            if complete {
+                scan.requests_read = Some((from, thread.updated_ms, thread.item_count));
+            }
+        }
+    }
+
+    fn pending(
+        &mut self,
+        thread: &str,
+        query: Query<'_>,
+        read: impl FnMut(Option<i64>) -> Result<Value, McpError>,
+    ) -> Result<Pending, McpError> {
+        self.reserved.remove(thread);
+        let available = PAGES_PER_TICK - self.pages - self.reserved.len() * PAGES_PER_THREAD;
+        let scan = self.scans.entry(thread.to_owned()).or_default();
+        let before = scan.tick.pages;
+        let limit = PAGES_PER_THREAD.min(before + available);
+        let result = scan.pending(query, limit, read);
+        self.pages += scan.tick.pages - before;
+        if matches!(result, Err(McpError::Deferred))
+            && limit < PAGES_PER_THREAD
+            && !self.deferred.iter().any(|id| id == thread)
+        {
+            self.deferred.push_back(thread.to_owned());
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Query<'a> {
+    Exact(&'a str),
+    Requests,
+    Cards,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Hit {
+    position: i64,
+    waiting: bool,
+    card: bool,
+    reported: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Tick {
+    used: bool,
+    pages: usize,
+    title: String,
+    fresh: HashMap<String, Value>,
+    failed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Scan {
+    // Sorted, disjoint half-open ranges. Appends can leave a hole between
+    // the new tail and the saved suffix. Fill that hole before looking older.
+    ranges: Vec<std::ops::Range<i64>>,
+    latest: HashMap<String, Hit>,
+    cards_read: Option<u64>,
+    requests_read: Option<(i64, i64, Option<u64>)>,
+    #[serde(skip)]
+    tick: Tick,
+}
+
+impl Scan {
+    fn reset(&mut self) {
+        self.ranges.clear();
+        self.latest.clear();
+        self.requests_read = None;
+        self.cards_read = None;
+    }
+
+    // When many waiting items need separate refreshes, the caller acknowledges
+    // only the batch it actually handled. Newly appended IDs remain eligible.
+    fn finish_batch(&mut self, cards: bool, complete: bool) {
+        for (id, hit) in &mut self.latest {
+            if hit.card == cards {
+                hit.reported = !complete && (hit.reported || self.tick.fresh.contains_key(id));
+            }
+        }
+    }
+
+    fn page(&mut self, page: &Value, before: Option<i64>) -> Result<(), McpError> {
+        let incomplete = || McpError::Failed("incomplete activity page".into());
+        let (items, earlier) = activity_page(page, before)?;
+        let end = match items.last() {
+            Some(last) => last["position"]
+                .as_i64()
+                .and_then(|p| p.checked_add(1))
+                .ok_or_else(incomplete)?,
+            None => 0,
+        };
+        let start = earlier.unwrap_or(0);
+        let mut hits = Vec::new();
+        for item in items {
             let kind = item["type"].as_str().ok_or_else(incomplete)?;
             let card = CARD_TYPES.contains(&kind);
             if !card && !matches!(kind, "user_input_request" | "approval_request") {
@@ -660,24 +838,154 @@ fn read_pending(
             } else {
                 request_id_of(raw)
             };
-            if target.is_some_and(|wanted| wanted != id) || !seen.insert(id) {
-                continue;
-            }
-            if item["status"].as_str().ok_or_else(incomplete)? == "waiting" {
-                pending.items.push(item.clone());
-            }
-            if target.is_some() {
-                return Ok(pending);
-            }
+            let waiting = item["status"].as_str().ok_or_else(incomplete)? == "waiting";
+            let position = item["position"].as_i64().ok_or_else(incomplete)?;
+            hits.push((
+                id,
+                Hit {
+                    position,
+                    waiting,
+                    card,
+                    reported: false,
+                },
+                item,
+            ));
         }
 
-        if earlier.is_none() {
-            pending.items.reverse();
-            return Ok(pending);
+        if before.is_none() {
+            self.tick.title = title_of(page);
+            if self.ranges.last().is_some_and(|r| end < r.end) {
+                self.reset();
+            }
         }
-        before = earlier;
+        for (id, mut hit, item) in hits {
+            if let Some(old) = self.latest.get(&id) {
+                if old.position > hit.position {
+                    continue;
+                }
+                hit.reported = old.position == hit.position && old.reported;
+            }
+            if hit.waiting {
+                self.tick.fresh.insert(id.clone(), item.clone());
+            } else {
+                self.tick.fresh.remove(&id);
+            }
+            self.latest.insert(id, hit);
+        }
+        let mut range = start..end;
+        while self
+            .ranges
+            .last()
+            .is_some_and(|r| r.start <= range.end && r.end >= range.start)
+        {
+            let Some(r) = self.ranges.pop() else { break };
+            range = range.start.min(r.start)..range.end.max(r.end);
+        }
+        self.ranges.push(range);
+        if before.is_some()
+            && let Some(n) = page["thread"]["itemCount"].as_i64()
+            && self.ranges.last().is_some_and(|r| r.end != n)
+        {
+            return Err(McpError::Deferred);
+        }
+        Ok(())
     }
-    Err(McpError::Failed("activity page limit reached".into()))
+
+    // A bad page must leave the cursor in place and prevent another caller
+    // from trusting an older snapshot for the rest of this tick.
+    fn fetch(
+        &mut self,
+        before: Option<i64>,
+        read: &mut impl FnMut(Option<i64>) -> Result<Value, McpError>,
+    ) -> Result<(), McpError> {
+        self.tick.pages += 1;
+        self.tick.failed = true;
+        self.page(&read(before)?, before)?;
+        self.tick.failed = false;
+        Ok(())
+    }
+
+    fn pending(
+        &mut self,
+        query: Query<'_>,
+        limit: usize,
+        mut read: impl FnMut(Option<i64>) -> Result<Value, McpError>,
+    ) -> Result<Pending, McpError> {
+        self.tick.used = true;
+        if self.tick.failed {
+            return Err(McpError::Deferred);
+        }
+        loop {
+            let before = if self.tick.pages == 0 {
+                None
+            } else {
+                let start = self.ranges.last().map_or(0, |r| r.start);
+                match query {
+                    Query::Exact(id)
+                        if self.latest.get(id).is_some_and(|hit| hit.position >= start) =>
+                    {
+                        break;
+                    }
+                    _ if start == 0 => break,
+                    _ => Some(start),
+                }
+            };
+            if self.tick.pages >= limit {
+                return Err(McpError::Deferred);
+            }
+            self.fetch(before, &mut read)?;
+        }
+        let mut result = Pending {
+            complete: true,
+            title: self.tick.title.clone(),
+            items: Vec::new(),
+        };
+        let mut waiting: Vec<_> = match query {
+            Query::Exact(id) => self
+                .latest
+                .get(id)
+                .filter(|hit| hit.waiting)
+                .map(|hit| (hit.position, id.to_owned()))
+                .into_iter()
+                .collect(),
+            _ => self
+                .latest
+                .iter()
+                .filter(|(_, hit)| {
+                    hit.waiting && !hit.reported && hit.card == matches!(query, Query::Cards)
+                })
+                .map(|(id, hit)| (hit.position, id.clone()))
+                .collect(),
+        };
+        waiting.sort_unstable();
+        for (pos, id) in waiting.into_iter().rev() {
+            if !self.tick.fresh.contains_key(&id) {
+                if self.tick.pages >= limit {
+                    if matches!(query, Query::Exact(_)) {
+                        return Err(McpError::Deferred);
+                    }
+                    result.complete = false;
+                    continue;
+                }
+                self.fetch(Some(pos + 1), &mut read)?;
+                if self.latest[&id].waiting && !self.tick.fresh.contains_key(&id) {
+                    // A different item occupies the saved position. Forget the
+                    // index and rebuild it before concluding the request is gone.
+                    self.reset();
+                    self.tick.failed = true;
+                    return Err(McpError::Deferred);
+                }
+            }
+            if let Some(item) = self.tick.fresh.get(&id) {
+                result.items.push(item.clone());
+            }
+        }
+        if !result.complete && result.items.is_empty() {
+            return Err(McpError::Deferred);
+        }
+        result.items.reverse();
+        Ok(result)
+    }
 }
 
 fn parse_waiting_requests(items: &[Value]) -> Vec<WaitingRequest> {
@@ -823,7 +1131,7 @@ fn read_snapshot(
         page = match read(cursor) {
             Ok(page) => page,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
-            Err(McpError::Failed(_)) => break,
+            Err(McpError::Failed(_) | McpError::Deferred) => break,
         };
     }
     Ok(snapshot)
@@ -1436,6 +1744,200 @@ mod tests {
             ]
         );
     }
+    fn read_pending(
+        target: Option<&str>,
+        mut read: impl FnMut(Option<i64>) -> Result<Value, McpError>,
+    ) -> Result<Pending, McpError> {
+        let mut scan = Scan::default();
+        let query = target.map_or(Query::Requests, Query::Exact);
+        let mut pending = scan.pending(query, PAGES_PER_THREAD, &mut read)?;
+        if target.is_none() {
+            pending
+                .items
+                .extend(scan.pending(Query::Cards, PAGES_PER_THREAD, read)?.items);
+        }
+        Ok(pending)
+    }
+
+    // Serve one item per page so this exercises more than 100 page boundaries.
+    fn history_page(end: i64, before: Option<i64>, mut item: Value) -> Value {
+        let pos = before.unwrap_or(end) - 1;
+        item["position"] = json!(pos);
+        json!({"thread":{"itemCount":end}, "hasMore":before.is_some(),
+            "items":[item], "earlierPosition":(pos > 0).then_some(pos), "nextPosition":pos})
+    }
+
+    #[test]
+    fn busy_history_resumes_after_restart_and_a_bad_page_without_reviving_resolved_work() {
+        let mut activity = Activity::default();
+        for tick in 0..30 {
+            activity.begin_tick();
+            let end = 110 + tick;
+            let mut reads = 0;
+            let mut read = |before: Option<i64>| {
+                reads += 1;
+                if tick == 3 && reads == 2 {
+                    return Ok(json!({"hasMore":false, "items":[]}));
+                }
+                let item = match before.unwrap_or(end) - 1 {
+                    0 => {
+                        json!({"type":"user_input_request","itemId":"turn-item:q","status":"waiting"})
+                    }
+                    1 => {
+                        json!({"type":"approval_request","itemId":"turn-item:a","status":"waiting"})
+                    }
+                    2 => {
+                        json!({"type":"link_request","itemId":"turn-item:card","status":"waiting"})
+                    }
+                    107 => {
+                        json!({"type":"user_input_request","itemId":"turn-item:old","status":"waiting","text":"private body"})
+                    }
+                    114 => {
+                        json!({"type":"user_input_request","itemId":"turn-item:old","status":"completed"})
+                    }
+                    _ => json!({"type":"tool_call"}),
+                };
+                Ok(history_page(end, before, item))
+            };
+            let requests = activity.pending("job", Query::Requests, &mut read);
+            let cards = activity.pending("job", Query::Cards, &mut read);
+            let exact = activity.pending("job", Query::Exact("q"), &mut read);
+            assert!(reads <= PAGES_PER_THREAD);
+            if let Ok(pending) = requests {
+                assert!(pending.complete);
+                let found = parse_waiting_requests(&pending.items);
+                assert_eq!(
+                    found
+                        .iter()
+                        .map(|r| r.request_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["q", "a"]
+                );
+                assert_eq!(
+                    parse_waiting_cards(&cards.unwrap().items)[0].item_id,
+                    "turn-item:card"
+                );
+                assert_eq!(exact.unwrap().items[0]["itemId"], "turn-item:q");
+                return;
+            }
+            assert!(cards.is_err() && exact.is_err());
+            activity.end_tick();
+            let saved = serde_json::to_string(&activity).unwrap();
+            assert!(!saved.contains("private body"));
+            activity = serde_json::from_str(&saved).unwrap();
+        }
+        panic!("no progress in a growing thread");
+    }
+
+    #[test]
+    fn a_changed_listing_invalidates_a_finished_pass_even_if_the_count_returns() {
+        let mut activity = Activity::default();
+        let mut thread = ListedThread {
+            thread_id: "job".into(),
+            project_id: "p".into(),
+            status: "waiting".into(),
+            latest_run_id: None,
+            updated_ms: 10,
+            item_count: Some(3),
+        };
+        let mut read = |before| Ok(history_page(3, before, json!({"type":"tool_call"})));
+        assert!(activity.requests_due(&thread, 1));
+        assert!(
+            activity
+                .pending("job", Query::Requests, &mut read)
+                .unwrap()
+                .complete
+        );
+        activity.requests_done(&thread, 1, true);
+        activity.begin_tick();
+        assert!(!activity.requests_due(&thread, 1));
+        thread.item_count = Some(2);
+        assert!(activity.requests_due(&thread, 1));
+        assert!(
+            activity
+                .pending("job", Query::Requests, |_| Ok(json!({})))
+                .is_err()
+        );
+        activity.begin_tick();
+        thread.item_count = Some(3);
+        assert!(activity.requests_due(&thread, 1));
+        let found = activity.pending("job", Query::Requests, |before| {
+            if before == Some(1) {
+                Ok(history_page(3, before, json!({"type":"approval_request","itemId":"turn-item:a","status":"waiting"})))
+            } else {
+                read(before)
+            }
+        }).unwrap();
+        assert_eq!(found.items.len(), 1);
+    }
+
+    #[test]
+    fn a_full_tick_leaves_room_for_deferred_threads_on_the_next_pass() {
+        let mut activity = Activity::default();
+        for tick in 0..2 {
+            activity.begin_tick();
+            let mut reads = 0;
+            for n in 0..PAGES_PER_TICK / PAGES_PER_THREAD {
+                let result = activity.pending(&n.to_string(), Query::Cards, |before| {
+                    reads += 1;
+                    Ok(history_page(200, before, json!({"type":"tool_call"})))
+                });
+                assert!(matches!(result, Err(McpError::Deferred)));
+            }
+            let short = activity.pending("short", Query::Requests, |before| {
+                reads += 1;
+                Ok(history_page(
+                    1,
+                    before,
+                    json!({"type":"approval_request","itemId":"turn-item:a","status":"waiting"}),
+                ))
+            });
+            assert!(reads <= PAGES_PER_TICK);
+            if tick == 0 {
+                assert!(matches!(short, Err(McpError::Deferred)));
+            } else {
+                assert_eq!(short.unwrap().items.len(), 1);
+            }
+            activity.end_tick();
+        }
+    }
+
+    #[test]
+    fn multiple_batches_refresh_old_candidates_and_include_new_arrivals() {
+        let mut activity = Activity::default();
+        let mut found = HashSet::new();
+        let mut end = 32;
+        for tick in 0..20 {
+            activity.begin_tick();
+            let thread = LiveThread {
+                thread_id: "job".into(),
+                project_id: "p".into(),
+                item_count: end as u64,
+            };
+            let pending = activity.pending("job", Query::Cards, |before| {
+                let pos = before.unwrap_or(end) - 1;
+                let status = if pos == 30 && tick > 0 { "completed" } else { "waiting" };
+                Ok(history_page(end, before, json!({"type":"link_request","itemId":format!("turn-item:{pos}"),"status":status})))
+            });
+            if let Ok(batch) = pending {
+                for card in parse_waiting_cards(&batch.items) {
+                    assert!(found.insert(card.item_id));
+                }
+                activity.cards_done(&thread, batch.complete);
+                if batch.complete {
+                    assert_eq!(found.len(), end as usize - 1);
+                    assert!(!found.contains("turn-item:30"));
+                    assert!(found.contains("turn-item:32"));
+                    assert!(!activity.cards_due(&thread));
+                    return;
+                }
+                end = 33;
+            }
+            activity.end_tick();
+        }
+        panic!("did not finish refreshing waiting cards");
+    }
+
     fn pending_page(mut page: Value) -> Pending {
         page["hasMore"] = json!(false);
         for (i, item) in page["items"].as_array_mut().unwrap().iter_mut().enumerate() {

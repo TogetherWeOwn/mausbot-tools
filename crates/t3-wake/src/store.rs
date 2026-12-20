@@ -99,6 +99,8 @@ pub struct DayCounts {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub activity: crate::mcp::Activity,
     pub cursors: HashMap<String, String>,
     pub wakes: Vec<WakeRecord>,
     pub last_logged_day: Option<String>,

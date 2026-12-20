@@ -96,7 +96,6 @@ fn run() -> Result<(), String> {
     let mut routes = config.routes()?;
     let mut attempts: HashMap<String, u32> = HashMap::new();
     let mut decided: HashSet<String> = HashSet::new();
-    let mut quiet: HashMap<String, Quiet> = HashMap::new();
     log!(
         "start url={} dry_run={} routes={} default={}",
         config.url,
@@ -120,6 +119,7 @@ fn run() -> Result<(), String> {
             }
             openmausbot::send(bot, task, id, text)
         };
+        state.activity.begin_tick();
         let tick_ms = now_ms();
         let mut clean = true;
         let mut next_poll_ms = 30_000;
@@ -161,7 +161,7 @@ fn run() -> Result<(), String> {
                 state.synced_ms = Some(tick_ms);
             }
         }
-        match scan_cards(&mcp, &routes, &mut state, &mut attempts, &mut quiet) {
+        match scan_cards(&mcp, &routes, &mut state, &mut attempts) {
             Ok(()) => {}
             Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
             Err(why) => log!("card scan failed: {why}"),
@@ -183,6 +183,7 @@ fn run() -> Result<(), String> {
             }
         }
         follow_up(&config, &mcp, &routes, &mut state, &bots, send);
+        state.activity.end_tick();
         report_days(&mut state);
         if !config.dry_run {
             let now = now_ms();
@@ -203,41 +204,21 @@ fn run() -> Result<(), String> {
     }
 }
 
-struct Quiet {
-    item_count: u64,
-    read: bool,
-}
-
-/// Finds runs that wait on a card a person must answer (a secret, a link, a handoff, feedback).
-/// T3 sends no event for those and counts them in no pending request, so each tick lists live
-/// threads and reads the activity of a thread once its item count has held still for a
-/// tick: a run waiting on a card adds nothing until it is answered.
+// Waiting cards have no event and do not count as pending requests. Resume
+// even on a busy thread, then skip the unchanged history once it is covered.
 fn scan_cards(
     mcp: &Mcp,
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
-    quiet: &mut HashMap<String, Quiet>,
 ) -> Result<(), McpError> {
-    let live = mcp.live_threads()?;
-    quiet.retain(|id, _| live.iter().any(|thread| &thread.thread_id == id));
-    for thread in live {
-        let seen = quiet.entry(thread.thread_id.clone()).or_insert(Quiet {
-            item_count: u64::MAX,
-            read: false,
-        });
-        if seen.item_count != thread.item_count {
-            *seen = Quiet {
-                item_count: thread.item_count,
-                read: false,
-            };
+    for thread in mcp.live_threads()? {
+        if !state.activity.cards_due(&thread) {
             continue;
         }
-        if seen.read {
-            continue;
-        }
-        let cards = match mcp.waiting_cards(&thread.thread_id) {
+        let (cards, covered) = match mcp.waiting_cards(&thread.thread_id, &mut state.activity) {
             Ok(cards) => cards,
+            Err(McpError::Deferred) => continue,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
             Err(why) => {
                 log!("cards thread={} unreadable: {why}", thread.thread_id);
@@ -263,8 +244,8 @@ fn scan_cards(
             };
             done &= handle(mcp, routes, state, attempts, &event)?;
         }
-        if let Some(seen) = quiet.get_mut(&thread.thread_id) {
-            seen.read = done;
+        if done {
+            state.activity.cards_done(&thread, covered);
         }
     }
     Ok(())
@@ -342,8 +323,16 @@ fn reconcile(
         complete &= handle(mcp, routes, state, attempts, &event)?;
     }
     for thread in mcp.list_threads(&["waiting"], None)? {
-        let requests = match mcp.waiting_requests(&thread.thread_id) {
+        if !state.activity.requests_due(&thread, gap_from) {
+            continue;
+        }
+        let (requests, covered) = match mcp.waiting_requests(&thread.thread_id, &mut state.activity)
+        {
             Ok(requests) => requests,
+            Err(McpError::Deferred) => {
+                complete = false;
+                continue;
+            }
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
             Err(why) => {
                 log!(
@@ -354,6 +343,7 @@ fn reconcile(
                 continue;
             }
         };
+        let mut done = true;
         for request in requests {
             // A still-waiting request can outlast the bounded history of settled runs.
             if request.updated_ms.is_some_and(|ms| ms < gap_from) {
@@ -379,8 +369,12 @@ fn reconcile(
                 },
                 request.updated_ms.unwrap_or_else(now_ms),
             );
-            complete &= handle(mcp, routes, state, attempts, &event)?;
+            done &= handle(mcp, routes, state, attempts, &event)?;
         }
+        if done {
+            state.activity.requests_done(&thread, gap_from, covered);
+        }
+        complete &= done && covered;
     }
     Ok(complete)
 }
@@ -535,7 +529,7 @@ fn handle(
                 }
             }
         }
-        add_facts(mcp, event, &mut snapshot.facts);
+        add_facts(mcp, &mut state.activity, event, &mut snapshot.facts);
         decision = decide(event, &snapshot, routes);
     }
     log_decision(event, &decision);
@@ -592,7 +586,7 @@ fn handle(
     Ok(true)
 }
 
-fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
+fn add_facts(mcp: &Mcp, scans: &mut mcp::Activity, event: &Event, facts: &mut Facts) {
     let thread = &event.thread_id;
     let missing = |what: &str, why: &dyn std::fmt::Display| {
         log!("facts thread={thread} {what} unavailable: {why}");
@@ -623,13 +617,15 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
             Ok(snapshot) => *facts = snapshot.facts,
             Err(why) => missing("last message", &why),
         },
-        EventKind::NeedsInput { kind, request_id } => match mcp.request(thread, request_id, kind) {
-            Ok((title, request)) => {
-                facts.title = title;
-                facts.request = request;
+        EventKind::NeedsInput { kind, request_id } => {
+            match mcp.request(thread, scans, request_id, kind) {
+                Ok((title, request)) => {
+                    facts.title = title;
+                    facts.request = request;
+                }
+                Err(why) => missing("request", &why),
             }
-            Err(why) => missing("request", &why),
-        },
+        }
         EventKind::InputResolved { .. } => {}
     }
 }
@@ -837,7 +833,7 @@ fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
             wake.project_id = project;
         }
         let stands = match wake.request_id.as_deref() {
-            Some(id) => match mcp.still_waiting(&wake.thread_id, id) {
+            Some(id) => match mcp.still_waiting(&wake.thread_id, &mut state.activity, id) {
                 Ok(waiting) => waiting,
                 Err(why) => {
                     log!(
@@ -1145,7 +1141,7 @@ impl Recovery {
     }
 }
 
-fn acted(mcp: &Mcp, record: &WakeRecord) -> Result<bool, McpError> {
+fn acted(mcp: &Mcp, scans: &mut mcp::Activity, record: &WakeRecord) -> Result<bool, McpError> {
     let thread = mcp.thread_state(&record.thread_id)?;
     if thread.archived || thread.settled {
         return Ok(true);
@@ -1154,7 +1150,7 @@ fn acted(mcp: &Mcp, record: &WakeRecord) -> Result<bool, McpError> {
         if !decide::is_card_request(request) && thread.pending_request_count == 0 {
             return Ok(true);
         }
-        return Ok(!mcp.still_waiting(&record.thread_id, request)?);
+        return Ok(!mcp.still_waiting(&record.thread_id, scans, request)?);
     }
     let run = record.recovery.as_ref().and_then(|r| r.run_id.as_deref());
     Ok(thread.active_run_id.is_some()
@@ -1201,7 +1197,7 @@ fn follow_up(
             }
             _ => continue,
         };
-        match acted(mcp, w) {
+        match acted(mcp, &mut state.activity, w) {
             Ok(true) => {
                 log!("follow-up thread={} bot={} acted", w.thread_id, w.bot);
                 w.acted = Some(true);
@@ -1560,6 +1556,7 @@ mod tests {
     }
 
     fn reconcile_now(mcp: &Mcp, state: &mut State) {
+        state.activity.begin_tick();
         reconcile_gap(mcp, &routes(), state, &mut HashMap::new(), now_ms()).unwrap();
     }
 
@@ -1710,6 +1707,7 @@ mod tests {
         state.mark_gap(since);
         t3.stuck_activity.store(true, Ordering::SeqCst);
         for _ in 0..=MAX_ATTEMPTS {
+            state.activity.begin_tick();
             reconcile_gap(&mcp, &routes(), &mut state, &mut attempts, now_ms()).unwrap();
             assert_eq!(state.gap_from_ms, Some(since));
             assert_eq!(queued(&state), [(WakeKind::Parked, "t-1", "bot-lead")]);
