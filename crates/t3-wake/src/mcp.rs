@@ -55,6 +55,7 @@ pub struct LiveThread {
     pub thread_id: String,
     pub project_id: String,
     pub item_count: u64,
+    pub updated_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,13 +247,13 @@ impl Mcp {
         id: &str,
     ) -> Result<bool, McpError> {
         Ok(!self
-            .pending(thread_id, scans, Query::Exact(id), 10)?
+            .pending(thread_id, scans, Query::Validate(id), 10)?
             .items
             .is_empty())
     }
 
     /// Live statuses take T3's fast path, so this stays cheap to call every tick.
-    pub fn live_threads(&self) -> Result<Vec<LiveThread>, McpError> {
+    pub fn live_threads(&self) -> Result<(Vec<LiveThread>, bool), McpError> {
         let mut threads = Vec::new();
         let mut cursor: Option<Value> = None;
         for _ in 0..20 {
@@ -262,13 +263,21 @@ impl Mcp {
                 args["cursor"] = cursor;
             }
             let page = self.call_tool("t3_thread_list", args)?;
+            if !page["threads"].as_array().is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    row["relationshipToParent"] == "subagent"
+                        || (row["threadId"].is_string() && row["itemCount"].is_u64())
+                })
+            }) {
+                return Err(McpError::Failed("incomplete live thread list".into()));
+            }
             threads.extend(parse_live_threads(&page));
             match page.get("nextCursor") {
                 Some(next) if !next.is_null() => cursor = Some(next.clone()),
                 _ => break,
             }
         }
-        Ok(threads)
+        Ok((threads, cursor.is_none()))
     }
 
     /// Non-subagent threads in any of `statuses`, newest update first, down to `updated_since_ms`.
@@ -528,6 +537,7 @@ fn parse_live_threads(page: &Value) -> Vec<LiveThread> {
                     .unwrap_or_default()
                     .to_owned(),
                 item_count: thread.get("itemCount")?.as_u64()?,
+                updated_ms: thread["updatedAt"].as_str().and_then(parse_iso_ms),
             })
         })
         .collect()
@@ -664,6 +674,7 @@ const PAGES_PER_TICK: usize = 64;
 pub struct Activity {
     scans: HashMap<String, Scan>,
     deferred: VecDeque<String>,
+    route_revision: Option<String>,
     #[serde(skip)]
     pages: usize,
     #[serde(skip)]
@@ -686,23 +697,42 @@ impl Activity {
         }
     }
 
-    pub fn end_tick(&mut self) {
-        self.scans.retain(|_, scan| scan.tick.used);
+    // Only a complete listing proves that unvisited threads are gone.
+    pub fn end_tick(&mut self, listed: bool) {
+        if listed {
+            self.scans.retain(|_, scan| scan.tick.used);
+        }
         self.deferred.retain(|id| self.scans.contains_key(id));
+    }
+
+    // An acknowledged batch can include routing skips. Reconsider them on
+    // reload, keeping the position index and the separate delivery receipts.
+    pub fn routes_changed(&mut self, revision: &str) -> bool {
+        if self.route_revision.as_deref() == Some(revision) {
+            return false;
+        }
+        self.route_revision = Some(revision.to_owned());
+        for scan in self.scans.values_mut() {
+            scan.cards_read = None;
+            scan.requests_read = None;
+            for hit in scan.latest.values_mut() {
+                hit.reported = false;
+            }
+        }
+        true
     }
 
     pub fn cards_due(&mut self, thread: &LiveThread) -> bool {
         let scan = self.scans.entry(thread.thread_id.clone()).or_default();
-        scan.tick.used = true;
+        scan.observe(Some(thread.item_count), thread.updated_ms);
         scan.cards_read != Some(thread.item_count)
     }
 
     pub fn cards_done(&mut self, thread: &LiveThread, complete: bool) {
-        if let Some(scan) = self.scans.get_mut(&thread.thread_id) {
-            scan.finish_batch(true, complete);
-            if complete {
-                scan.cards_read = scan.ranges.last().map(|r| r.end as u64);
-            }
+        if let Some(scan) = self.scans.get_mut(&thread.thread_id)
+            && scan.finish_batch(true, complete)
+        {
+            scan.cards_read = scan.ranges.last().map(|r| r.end as u64);
         }
     }
 
@@ -710,7 +740,7 @@ impl Activity {
     // completed threads until their listing changes or a new gap begins.
     pub fn requests_due(&mut self, thread: &ListedThread, from: i64) -> bool {
         let scan = self.scans.entry(thread.thread_id.clone()).or_default();
-        scan.tick.used = true;
+        scan.observe(thread.item_count, Some(thread.updated_ms));
         if scan.requests_read == Some((from, thread.updated_ms, thread.item_count)) {
             return false;
         }
@@ -728,13 +758,14 @@ impl Activity {
         true
     }
 
-    pub fn requests_done(&mut self, thread: &ListedThread, from: i64, complete: bool) {
-        if let Some(scan) = self.scans.get_mut(&thread.thread_id) {
-            scan.finish_batch(false, complete);
-            if complete {
-                scan.requests_read = Some((from, thread.updated_ms, thread.item_count));
-            }
+    pub fn requests_done(&mut self, thread: &ListedThread, from: i64, complete: bool) -> bool {
+        if let Some(scan) = self.scans.get_mut(&thread.thread_id)
+            && scan.finish_batch(false, complete)
+        {
+            scan.requests_read = Some((from, thread.updated_ms, thread.item_count));
+            return true;
         }
+        false
     }
 
     fn pending(
@@ -763,6 +794,7 @@ impl Activity {
 #[derive(Clone, Copy)]
 enum Query<'a> {
     Exact(&'a str),
+    Validate(&'a str),
     Requests,
     Cards,
 }
@@ -790,6 +822,9 @@ struct Scan {
     // the new tail and the saved suffix. Fill that hole before looking older.
     ranges: Vec<std::ops::Range<i64>>,
     latest: HashMap<String, Hit>,
+    listing: Option<(u64, i64)>,
+    #[serde(default)]
+    revisit: bool,
     cards_read: Option<u64>,
     requests_read: Option<(i64, i64, Option<u64>)>,
     #[serde(skip)]
@@ -797,7 +832,30 @@ struct Scan {
 }
 
 impl Scan {
+    // A changed thread can have the same visible length after edits or
+    // rewind. Finish an in-progress pass before revisiting it so repeated
+    // updates cannot keep a buried item out of reach.
+    fn observe(&mut self, count: Option<u64>, updated: Option<i64>) {
+        self.tick.used = true;
+        let Some(version) = count.zip(updated) else {
+            return;
+        };
+        if let Some((n, time)) = self.listing.replace(version)
+            && n == version.0
+            && time != version.1
+            && self.ranges.last().is_some_and(|r| r.end as u64 == n)
+        {
+            if self.tick.pages == 0 && (self.cards_read.is_some() || self.requests_read.is_some()) {
+                self.reset();
+            } else {
+                self.revisit = true;
+            }
+        }
+    }
+
     fn reset(&mut self) {
+        self.revisit = false;
+        self.tick.fresh.clear();
         self.ranges.clear();
         self.latest.clear();
         self.requests_read = None;
@@ -806,12 +864,18 @@ impl Scan {
 
     // When many waiting items need separate refreshes, the caller acknowledges
     // only the batch it actually handled. Newly appended IDs remain eligible.
-    fn finish_batch(&mut self, cards: bool, complete: bool) {
+    fn finish_batch(&mut self, cards: bool, complete: bool) -> bool {
+        if complete && self.revisit {
+            self.reset();
+            self.tick.failed = true;
+            return false;
+        }
         for (id, hit) in &mut self.latest {
             if hit.card == cards {
                 hit.reported = !complete && (hit.reported || self.tick.fresh.contains_key(id));
             }
         }
+        complete
     }
 
     fn page(&mut self, page: &Value, before: Option<i64>) -> Result<(), McpError> {
@@ -915,6 +979,18 @@ impl Scan {
         if self.tick.failed {
             return Err(McpError::Deferred);
         }
+        // Discovery and fact lookup may share a snapshot. A release or
+        // reminder must check both the current tail and the target anew.
+        let query = if let Query::Validate(id) = query {
+            if self.tick.pages >= limit {
+                return Err(McpError::Deferred);
+            }
+            self.tick.fresh.remove(id);
+            self.fetch(None, &mut read)?;
+            Query::Exact(id)
+        } else {
+            query
+        };
         loop {
             let before = if self.tick.pages == 0 {
                 None
@@ -1821,12 +1897,132 @@ mod tests {
                 return;
             }
             assert!(cards.is_err() && exact.is_err());
-            activity.end_tick();
+            activity.end_tick(true);
             let saved = serde_json::to_string(&activity).unwrap();
             assert!(!saved.contains("private body"));
             activity = serde_json::from_str(&saved).unwrap();
         }
         panic!("no progress in a growing thread");
+    }
+
+    #[test]
+    fn failed_listings_preserve_progress_until_a_complete_listing_prunes_it() {
+        let mut activity = Activity::default();
+        for tick in 0..6 {
+            activity.begin_tick();
+            if tick % 2 == 0 {
+                let pending = activity.pending("job", Query::Cards, |before| {
+                    let item = if before == Some(1) {
+                        json!({"type":"link_request","itemId":"turn-item:card","status":"waiting"})
+                    } else {
+                        json!({"type":"tool_call"})
+                    };
+                    Ok(history_page(18, before, item))
+                });
+                if tick == 4 {
+                    assert_eq!(pending.unwrap().items.len(), 1);
+                } else {
+                    assert!(matches!(pending, Err(McpError::Deferred)));
+                }
+            }
+            activity.end_tick(tick % 2 == 0);
+            activity = serde_json::from_value(serde_json::to_value(activity).unwrap()).unwrap();
+        }
+        activity.begin_tick();
+        activity.end_tick(true);
+        assert!(activity.scans.is_empty());
+    }
+
+    #[test]
+    fn validation_needs_a_new_read_even_after_discovery() {
+        let mut scan = Scan::default();
+        let page = |before, status| {
+            let item = if before == Some(1) {
+                json!({"type":"user_input_request","itemId":"turn-item:q","status":status})
+            } else {
+                json!({"type":"user_input_request","itemId":"turn-item:other","status":"waiting"})
+            };
+            Ok(history_page(2, before, item))
+        };
+        let found = scan
+            .pending(Query::Requests, 2, |b| page(b, "waiting"))
+            .unwrap();
+        assert_eq!(found.items.len(), 2);
+        let validate = |b| page(b, "completed");
+        assert!(matches!(
+            scan.pending(Query::Validate("q"), 2, validate),
+            Err(McpError::Deferred)
+        ));
+        assert!(
+            scan.pending(Query::Validate("q"), 4, validate)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert_eq!(scan.tick.pages, 4);
+    }
+
+    #[test]
+    fn a_route_reload_reopens_partial_batches_without_losing_the_index() {
+        let mut activity = Activity::default();
+        activity.routes_changed("first");
+        let thread = LiveThread {
+            thread_id: "job".into(),
+            project_id: "p".into(),
+            item_count: 3,
+            updated_ms: Some(1),
+        };
+        let read = |before: Option<i64>| {
+            let id = before.unwrap_or(3) - 1;
+            Ok(history_page(
+                3,
+                before,
+                json!({"type":"link_request","itemId":format!("turn-item:{id}"),"status":"waiting"}),
+            ))
+        };
+        assert!(activity.cards_due(&thread));
+        activity.pending("job", Query::Cards, read).unwrap();
+        activity.begin_tick();
+        let batch = activity
+            .scans
+            .get_mut("job")
+            .unwrap()
+            .pending(Query::Cards, 2, read)
+            .unwrap();
+        assert!(!batch.complete);
+        activity.cards_done(&thread, false);
+        activity.begin_tick();
+        let mut reloaded = activity.clone();
+        assert!(reloaded.routes_changed("second"));
+        assert_eq!(
+            reloaded
+                .pending("job", Query::Cards, read)
+                .unwrap()
+                .items
+                .len(),
+            3
+        );
+        assert!(!activity.routes_changed("first"));
+        assert_eq!(
+            activity
+                .pending("job", Query::Cards, read)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        activity.cards_done(&thread, true);
+        assert!(!activity.cards_due(&thread));
+        assert!(activity.routes_changed("second"));
+        assert!(activity.cards_due(&thread));
+        assert_eq!(
+            activity
+                .pending("job", Query::Cards, read)
+                .unwrap()
+                .items
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -1898,7 +2094,7 @@ mod tests {
             } else {
                 assert_eq!(short.unwrap().items.len(), 1);
             }
-            activity.end_tick();
+            activity.end_tick(true);
         }
     }
 
@@ -1913,6 +2109,7 @@ mod tests {
                 thread_id: "job".into(),
                 project_id: "p".into(),
                 item_count: end as u64,
+                updated_ms: None,
             };
             let pending = activity.pending("job", Query::Cards, |before| {
                 let pos = before.unwrap_or(end) - 1;
@@ -1933,7 +2130,7 @@ mod tests {
                 }
                 end = 33;
             }
-            activity.end_tick();
+            activity.end_tick(true);
         }
         panic!("did not finish refreshing waiting cards");
     }

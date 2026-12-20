@@ -69,10 +69,12 @@ impl Config {
         })
     }
 
-    fn routes(&self) -> Result<Routes, String> {
+    fn routes(&self) -> Result<(Routes, String), String> {
         let path = self.config_dir.join("routes.json");
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        serde_json::from_str(&text)
+            .map(|routes| (routes, decide::hashed_id("routes", &text)))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     fn token(&self) -> Result<String, String> {
@@ -93,7 +95,7 @@ fn run() -> Result<(), String> {
     let config = Config::from_env()?;
     let mcp = Mcp::new(config.url.clone(), config.token()?);
     let mut state = State::load(&config.state_path).map_err(|e| format!("state: {e}"))?;
-    let mut routes = config.routes()?;
+    let (mut routes, mut revision) = config.routes()?;
     let mut attempts: HashMap<String, u32> = HashMap::new();
     let mut decided: HashSet<String> = HashSet::new();
     log!(
@@ -109,8 +111,11 @@ fn run() -> Result<(), String> {
     state.synced_ms.get_or_insert_with(now_ms);
     loop {
         match config.routes() {
-            Ok(fresh) => routes = fresh,
+            Ok(fresh) => (routes, revision) = fresh,
             Err(why) => log!("routes unreadable, keeping the last good copy: {why}"),
+        }
+        if state.activity.routes_changed(&revision) {
+            decided.clear();
         }
         let bots = Directory::default();
         let send = |bot: &str, task: Task, id: &str, text: &str| {
@@ -161,11 +166,17 @@ fn run() -> Result<(), String> {
                 state.synced_ms = Some(tick_ms);
             }
         }
-        match scan_cards(&mcp, &routes, &mut state, &mut attempts) {
-            Ok(()) => {}
-            Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
-            Err(why) => log!("card scan failed: {why}"),
-        }
+        let listed = match scan_cards(&mcp, &routes, &mut state, &mut attempts) {
+            Ok(complete) => complete,
+            Err(McpError::Unauthorized) => {
+                alert_auth(&config, &routes, &mut state, send);
+                false
+            }
+            Err(why) => {
+                log!("card scan failed: {why}");
+                false
+            }
+        };
         flush_held(&config, &mcp, &routes, &mut state);
         flush_outbox(&config, &mcp, &routes, &mut state, send);
         if !config.dry_run && routes.escalation.is_some() {
@@ -183,7 +194,7 @@ fn run() -> Result<(), String> {
             }
         }
         follow_up(&config, &mcp, &routes, &mut state, &bots, send);
-        state.activity.end_tick();
+        state.activity.end_tick(listed);
         report_days(&mut state);
         if !config.dry_run {
             let now = now_ms();
@@ -211,8 +222,9 @@ fn scan_cards(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
-) -> Result<(), McpError> {
-    for thread in mcp.live_threads()? {
+) -> Result<bool, McpError> {
+    let (threads, listed) = mcp.live_threads()?;
+    for thread in threads {
         if !state.activity.cards_due(&thread) {
             continue;
         }
@@ -248,7 +260,7 @@ fn scan_cards(
             state.activity.cards_done(&thread, covered);
         }
     }
-    Ok(())
+    Ok(listed)
 }
 
 fn reconcile_gap(
@@ -371,10 +383,7 @@ fn reconcile(
             );
             done &= handle(mcp, routes, state, attempts, &event)?;
         }
-        if done {
-            state.activity.requests_done(&thread, gap_from, covered);
-        }
-        complete &= done && covered;
+        complete &= done && state.activity.requests_done(&thread, gap_from, covered);
     }
     Ok(complete)
 }
@@ -529,7 +538,14 @@ fn handle(
                 }
             }
         }
-        add_facts(mcp, &mut state.activity, event, &mut snapshot.facts);
+        // A replayed poll must not spend its scan budget on requests
+        // delivered before a deferred sibling. Driver lookup preserves IDs.
+        let replay = wake.request_id.is_some()
+            && (state.already_sent(&wake.send_id) || state.covered_by_notice(wake));
+        if !replay && !add_facts(mcp, &mut state.activity, event, &mut snapshot.facts) {
+            log!("facts thread={} request deferred", event.thread_id);
+            return Ok(false);
+        }
         decision = decide(event, &snapshot, routes);
     }
     log_decision(event, &decision);
@@ -586,7 +602,8 @@ fn handle(
     Ok(true)
 }
 
-fn add_facts(mcp: &Mcp, scans: &mut mcp::Activity, event: &Event, facts: &mut Facts) {
+// Only a budget deferral holds the poll cursor. Unavailable facts are optional.
+fn add_facts(mcp: &Mcp, scans: &mut mcp::Activity, event: &Event, facts: &mut Facts) -> bool {
     let thread = &event.thread_id;
     let missing = |what: &str, why: &dyn std::fmt::Display| {
         log!("facts thread={thread} {what} unavailable: {why}");
@@ -623,11 +640,13 @@ fn add_facts(mcp: &Mcp, scans: &mut mcp::Activity, event: &Event, facts: &mut Fa
                     facts.title = title;
                     facts.request = request;
                 }
+                Err(McpError::Deferred) => return false,
                 Err(why) => missing("request", &why),
             }
         }
         EventKind::InputResolved { .. } => {}
     }
+    true
 }
 
 fn flush_outbox(
@@ -1205,6 +1224,7 @@ fn follow_up(
                 continue;
             }
             Ok(false) => {}
+            Err(McpError::Deferred) if phase.is_none() => continue,
             Err(why) => {
                 log!(
                     "follow-up thread={} bot={} unreadable: {why}",
