@@ -152,7 +152,7 @@ fn run() -> Result<(), String> {
             }
         }
         if clean {
-            match reconcile_gap(&mcp, &routes, &mut state, &mut attempts) {
+            match reconcile_gap(&mcp, &routes, &mut state, &mut attempts, tick_ms) {
                 Ok(()) => {}
                 Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
                 Err(why) => log!("reconcile failed, will retry: {why}"),
@@ -275,16 +275,17 @@ fn reconcile_gap(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
+    now: i64,
 ) -> Result<(), McpError> {
     let Some(from) = state.gap_from_ms else {
         return Ok(());
     };
-    let since = (from - RECONCILE_MARGIN_MS).max(now_ms() - RECONCILE_MAX_MS);
+    let runs_since = (from - RECONCILE_MARGIN_MS).max(now - RECONCILE_MAX_MS);
     let queued_before = state.outbox.len();
-    let complete = reconcile(mcp, routes, state, attempts, since)?;
+    let complete = reconcile(mcp, routes, state, attempts, runs_since, from)?;
     log!(
         "reconcile since={} queued={} complete={complete}",
-        format_iso(since),
+        format_iso(runs_since),
         state.outbox.len().saturating_sub(queued_before)
     );
     if complete {
@@ -298,10 +299,11 @@ fn reconcile(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
-    since_ms: i64,
+    runs_since: i64,
+    gap_from: i64,
 ) -> Result<bool, McpError> {
     let mut complete = true;
-    for thread in mcp.list_threads(&["completed", "failed"], Some(since_ms))? {
+    for thread in mcp.list_threads(&["completed", "failed"], Some(runs_since))? {
         let Some(run_id) = thread.latest_run_id.clone() else {
             continue;
         };
@@ -314,7 +316,7 @@ fn reconcile(
         }
         let key = format!("reconcile:{}", thread.thread_id);
         let settled_ms = match mcp.run_settled_ms(&thread.thread_id, &run_id) {
-            Ok(Some(ms)) if ms >= since_ms => ms,
+            Ok(Some(ms)) if ms >= runs_since => ms,
             Ok(_) => continue,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
             Err(why) => {
@@ -353,7 +355,8 @@ fn reconcile(
             }
         };
         for request in requests {
-            if request.updated_ms.is_some_and(|ms| ms < since_ms) {
+            // A still-waiting request can outlast the bounded history of settled runs.
+            if request.updated_ms.is_some_and(|ms| ms < gap_from) {
                 continue;
             }
             let wake_kind = match request.kind {
@@ -1378,6 +1381,10 @@ mod tests {
     }
 
     fn fake_t3() -> FakeT3 {
+        fake_t3_with_request("user_input_request", None)
+    }
+
+    fn fake_t3_with_request(kind: &'static str, at: Option<i64>) -> FakeT3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let (up, truncated, just_settled) = (
@@ -1418,6 +1425,8 @@ mod tests {
                         is_truncated.load(Ordering::SeqCst),
                         is_just_settled.load(Ordering::SeqCst),
                         stuck.load(Ordering::SeqCst),
+                        kind,
+                        at,
                     );
                     (
                         "200 OK",
@@ -1442,10 +1451,18 @@ mod tests {
         }
     }
 
-    fn answer(request: &Value, truncated: bool, just_settled: bool, stuck: bool) -> Value {
+    fn answer(
+        request: &Value,
+        truncated: bool,
+        just_settled: bool,
+        stuck: bool,
+        kind: &str,
+        at: Option<i64>,
+    ) -> Value {
         let tool_text =
             |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}]});
-        let settled_at = format_iso(now_ms() - if just_settled { 0 } else { 60_000 });
+        let settled_at =
+            format_iso(at.unwrap_or_else(|| now_ms() - if just_settled { 0 } else { 60_000 }));
         let params = &request["params"];
         let args = &params["arguments"];
         let thread = args["threadId"].as_str().unwrap_or_default();
@@ -1505,7 +1522,7 @@ mod tests {
                 _ => {
                     let activity = args["view"] == "activity";
                     let item = if activity {
-                        json!({"position": 0, "type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
+                        json!({"position": 0, "type": kind, "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
                     } else {
                         json!({"type": "assistant_message", "runId": RUN, "text": "Two questions for the owner."})
                     };
@@ -1543,7 +1560,7 @@ mod tests {
     }
 
     fn reconcile_now(mcp: &Mcp, state: &mut State) {
-        reconcile_gap(mcp, &routes(), state, &mut HashMap::new()).unwrap();
+        reconcile_gap(mcp, &routes(), state, &mut HashMap::new(), now_ms()).unwrap();
     }
 
     fn queued(state: &State) -> Vec<(WakeKind, &str, &str)> {
@@ -1596,6 +1613,94 @@ mod tests {
     }
 
     #[test]
+    fn gap_requests_outlive_the_settled_run_window() {
+        let updated = 1_700_000_000_000;
+        let from = updated - 10_000;
+        let routes = Routes {
+            approval: Some("bot-approval".into()),
+            ..routes()
+        };
+        let config = scratch("gap-requests");
+        for (kind, expected, bot) in [
+            ("user_input_request", WakeKind::Question, "bot-lead"),
+            ("approval_request", WakeKind::Approval, "bot-approval"),
+        ] {
+            let t3 = fake_t3_with_request(kind, Some(updated));
+            let mcp = Mcp::new(t3.url, "token".into());
+            for age in [
+                24 * HOUR_MS - 1,
+                24 * HOUR_MS,
+                24 * HOUR_MS + 1,
+                25 * HOUR_MS,
+            ] {
+                let mut state = State::default();
+                state.mark_gap(from);
+                let now = updated + age;
+                let read = |state: &mut State| {
+                    reconcile_gap(&mcp, &routes, state, &mut HashMap::new(), now).unwrap();
+                };
+                t3.stuck_activity.store(true, Ordering::SeqCst);
+                read(&mut state);
+                assert_eq!(state.gap_from_ms, Some(from));
+                state.save(&config.state_path, now).unwrap();
+                let mut state = State::load(&config.state_path).unwrap();
+                t3.stuck_activity.store(false, Ordering::SeqCst);
+                read(&mut state);
+                assert_eq!(state.gap_from_ms, None);
+                let mut want = vec![];
+                if age <= 24 * HOUR_MS {
+                    want.push((WakeKind::Parked, "t-1", "bot-lead"));
+                }
+                want.push((expected, "t-2", bot));
+                assert_eq!(queued(&state), want, "{kind} at age {age}");
+            }
+            let mut state = State::default();
+            state.mark_gap(updated + 1);
+            reconcile_gap(
+                &mcp,
+                &routes,
+                &mut state,
+                &mut HashMap::new(),
+                updated + HOUR_MS,
+            )
+            .unwrap();
+            assert_eq!(queued(&state), [(WakeKind::Parked, "t-1", "bot-lead")]);
+        }
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn gap_request_receipts_survive_retention_only_until_the_gap_closes() {
+        let config = scratch("gap-retention");
+        let from = 1_700_000_000_000;
+        let now = from + 9 * 24 * HOUR_MS;
+        let mut state = State::default();
+        state.mark_gap(from);
+        for (id, request, sent) in [
+            ("before", Some("old"), from - 1),
+            ("stop", None, from),
+            ("question", Some("q"), from),
+            ("approval", Some("a"), from + 1),
+        ] {
+            state.add_wake(WakeRecord {
+                send_id: id.into(),
+                request_id: request.map(str::to_owned),
+                sent_ms: sent,
+                event_ms: sent,
+                ..WakeRecord::default()
+            });
+        }
+        state.save(&config.state_path, now).unwrap();
+        let mut state = State::load(&config.state_path).unwrap();
+        assert_eq!(state.wakes.len(), 2);
+        assert!(state.already_sent("question") && state.already_sent("approval"));
+        state.gap_from_ms = None;
+        state.save(&config.state_path, now).unwrap();
+        assert!(state.wakes.is_empty());
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
     fn stalled_activity_keeps_the_gap_until_the_exact_question_can_be_recovered() {
         let t3 = fake_t3();
         let mcp = Mcp::new(t3.url, "token".into());
@@ -1605,7 +1710,7 @@ mod tests {
         state.mark_gap(since);
         t3.stuck_activity.store(true, Ordering::SeqCst);
         for _ in 0..=MAX_ATTEMPTS {
-            reconcile_gap(&mcp, &routes(), &mut state, &mut attempts).unwrap();
+            reconcile_gap(&mcp, &routes(), &mut state, &mut attempts, now_ms()).unwrap();
             assert_eq!(state.gap_from_ms, Some(since));
             assert_eq!(queued(&state), [(WakeKind::Parked, "t-1", "bot-lead")]);
         }
