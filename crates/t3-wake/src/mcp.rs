@@ -4,6 +4,7 @@
 //! request carries the revision in a header and in `_meta`, plus an `Mcp-Method` header, and an
 //! `Mcp-Name` header for calls that name a target.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -199,22 +200,42 @@ impl Mcp {
         .and_then(item_text))
     }
 
+    fn pending(
+        &self,
+        thread_id: &str,
+        target: Option<&str>,
+        limit: usize,
+        chars: usize,
+    ) -> Result<Pending, McpError> {
+        read_pending(target, |before| {
+            let mut args = json!({"threadId": thread_id, "view": "activity", "limit": if before.is_none() { limit } else { 100 },
+                "maxCharsPerItem": chars, "runLimit": 1});
+            if let Some(pos) = before {
+                args["beforePosition"] = json!(pos);
+            }
+            self.read_thread(args)
+        })
+    }
+
     pub fn request(
         &self,
         thread_id: &str,
+        request_id: &str,
         kind: &InputKind,
     ) -> Result<(String, Option<String>), McpError> {
-        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 1_000, "runLimit": 1}))?;
-        let request = match kind {
-            InputKind::Approval => {
-                newest_item(&page, |item| item_is(item, "approval_request")).and_then(item_text)
+        let pending = self.pending(thread_id, Some(request_id), 20, 1_000)?;
+        let text = pending.items.first().and_then(|item| match kind {
+            InputKind::Approval if item_is(item, "approval_request") => item_text(item),
+            InputKind::UserInput if item_is(item, "user_input_request") => {
+                item_text(item).map(|text| questions_text(&text))
             }
-            InputKind::Card { .. } => None,
-            _ => newest_item(&page, |item| item_is(item, "user_input_request"))
-                .and_then(item_text)
-                .map(|text| questions_text(&text)),
-        };
-        Ok((title_of(&page), request))
+            _ => None,
+        });
+        Ok((pending.title, text))
+    }
+
+    pub fn still_waiting(&self, thread_id: &str, id: &str) -> Result<bool, McpError> {
+        Ok(!self.pending(thread_id, Some(id), 10, 1)?.items.is_empty())
     }
 
     /// Live statuses take T3's fast path, so this stays cheap to call every tick.
@@ -274,13 +295,15 @@ impl Mcp {
     }
 
     pub fn waiting_requests(&self, thread_id: &str) -> Result<Vec<WaitingRequest>, McpError> {
-        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 20, "maxCharsPerItem": 1, "runLimit": 1}))?;
-        Ok(parse_waiting_requests(&page))
+        Ok(parse_waiting_requests(
+            &self.pending(thread_id, None, 20, 1)?.items,
+        ))
     }
 
     pub fn waiting_cards(&self, thread_id: &str) -> Result<Vec<Card>, McpError> {
-        let page = self.read_thread(json!({"threadId": thread_id, "view": "activity", "limit": 10, "maxCharsPerItem": 200, "runLimit": 1}))?;
-        Ok(parse_waiting_cards(&page))
+        Ok(parse_waiting_cards(
+            &self.pending(thread_id, None, 10, 200)?.items,
+        ))
     }
 
     pub fn pull_requests(&self, thread_id: &str) -> Result<Vec<PullRequest>, McpError> {
@@ -557,12 +580,109 @@ fn request_id_of(item_id: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn parse_waiting_requests(page: &Value) -> Vec<WaitingRequest> {
-    page.get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|item| item.get("status").and_then(Value::as_str) == Some("waiting"))
+#[derive(Default)]
+struct Pending {
+    title: String,
+    items: Vec<Value>,
+}
+
+// Unlike the messages view, activity has a dense, zero-based position for every
+// visible item. Validate the whole page before trusting even an exact match:
+// a missing newer item could resolve an older waiting copy.
+fn activity_page(page: &Value, before: Option<i64>) -> Result<(&[Value], Option<i64>), McpError> {
+    let incomplete = || McpError::Failed("incomplete activity page".into());
+    let items = page["items"].as_array().ok_or_else(incomplete)?;
+    let more = page["hasMore"].as_bool().ok_or_else(incomplete)?;
+    let count = match page["thread"].get("itemCount") {
+        Some(n) => Some(n.as_i64().ok_or_else(incomplete)?),
+        None => None,
+    };
+    let Some(last) = items.last() else {
+        if before.is_some()
+            || count.is_some_and(|n| n != 0)
+            || more
+            || !page["nextPosition"].is_null()
+            || !page["earlierPosition"].is_null()
+        {
+            return Err(incomplete());
+        }
+        return Ok((items, None));
+    };
+    if !page["nextPosition"].is_null() && page["nextPosition"] != last["position"] {
+        return Err(incomplete());
+    }
+
+    let mut end = before.or(count);
+    for item in items.iter().rev() {
+        let pos = item["position"].as_i64().ok_or_else(incomplete)?;
+        if pos < 0 || end.is_some_and(|n| pos.checked_add(1) != Some(n)) {
+            return Err(incomplete());
+        }
+        end = Some(pos);
+    }
+    // hasMore can point toward newer items on a backward read. Only reaching
+    // position zero proves there is no older activity.
+    let start = end.ok_or_else(incomplete)?;
+    if start == 0 && page["earlierPosition"].is_null() && (!more || before.is_some()) {
+        Ok((items, None))
+    } else if start > 0 && page["earlierPosition"].as_i64() == Some(start) {
+        Ok((items, Some(start)))
+    } else {
+        Err(incomplete())
+    }
+}
+
+// Activity pages arrive newest first, with items oldest first within a page.
+// A newer resolution must hide an older waiting copy of the same request.
+fn read_pending(
+    target: Option<&str>,
+    mut read: impl FnMut(Option<i64>) -> Result<Value, McpError>,
+) -> Result<Pending, McpError> {
+    let incomplete = || McpError::Failed("incomplete activity page".into());
+    let mut pending = Pending::default();
+    let mut seen = HashSet::new();
+    let mut before = None;
+    for _ in 0..100 {
+        let page = read(before)?;
+        if before.is_none() {
+            pending.title = title_of(&page);
+        }
+        let (items, earlier) = activity_page(&page, before)?;
+        for item in items.iter().rev() {
+            let kind = item["type"].as_str().ok_or_else(incomplete)?;
+            let card = CARD_TYPES.contains(&kind);
+            if !card && !matches!(kind, "user_input_request" | "approval_request") {
+                continue;
+            }
+            let raw = item["itemId"].as_str().ok_or_else(incomplete)?;
+            let id = if card {
+                raw.to_owned()
+            } else {
+                request_id_of(raw)
+            };
+            if target.is_some_and(|wanted| wanted != id) || !seen.insert(id) {
+                continue;
+            }
+            if item["status"].as_str().ok_or_else(incomplete)? == "waiting" {
+                pending.items.push(item.clone());
+            }
+            if target.is_some() {
+                return Ok(pending);
+            }
+        }
+
+        if earlier.is_none() {
+            pending.items.reverse();
+            return Ok(pending);
+        }
+        before = earlier;
+    }
+    Err(McpError::Failed("activity page limit reached".into()))
+}
+
+fn parse_waiting_requests(items: &[Value]) -> Vec<WaitingRequest> {
+    items
+        .iter()
         .filter_map(|item| {
             let kind = match item.get("type").and_then(Value::as_str)? {
                 "user_input_request" => InputKind::UserInput,
@@ -582,15 +702,10 @@ pub fn parse_waiting_requests(page: &Value) -> Vec<WaitingRequest> {
         .collect()
 }
 
-pub fn parse_waiting_cards(page: &Value) -> Vec<Card> {
-    page.get("items")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|item| {
-            CARD_TYPES.iter().any(|kind| item_is(item, kind))
-                && item.get("status").and_then(Value::as_str) == Some("waiting")
-        })
+fn parse_waiting_cards(items: &[Value]) -> Vec<Card> {
+    items
+        .iter()
+        .filter(|item| CARD_TYPES.iter().any(|kind| item_is(item, kind)))
         .filter_map(|item| {
             let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
             Some(Card {
@@ -1321,6 +1436,137 @@ mod tests {
             ]
         );
     }
+    fn pending_page(mut page: Value) -> Pending {
+        page["hasMore"] = json!(false);
+        for (i, item) in page["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+            item["position"] = json!(i);
+        }
+        read_pending(None, |_| Ok(page.clone())).unwrap()
+    }
+
+    #[test]
+    fn older_activity_uses_the_exclusive_cursor_and_newest_status_per_id() {
+        let pages = [
+            json!({"hasMore":false,"earlierPosition":4,"items":[
+                {"position":4,"type":"link_request","itemId":"turn-item:done","status":"completed"},
+                {"position":5,"type":"approval_request","itemId":"turn-item:a","status":"waiting"}
+            ]}),
+            json!({"hasMore":true,"earlierPosition":2,"items":[
+                {"position":2,"type":"link_request","itemId":"turn-item:done","status":"waiting"},
+                {"position":3,"type":"approval_request","itemId":"turn-item:a","status":"waiting"}
+            ]}),
+            json!({"hasMore":true,"items":[
+                {"position":0,"type":"secret_request","itemId":"turn-item:key","status":"waiting"},
+                {"position":1,"type":"user_input_request","itemId":"turn-item:q","status":"waiting"}
+            ]}),
+        ];
+        let read = |cursor| {
+            Ok(match cursor {
+                None => pages[0].clone(),
+                Some(4) => pages[1].clone(),
+                Some(2) => pages[2].clone(),
+                _ => panic!("unexpected cursor {cursor:?}"),
+            })
+        };
+        let pending = read_pending(None, read).unwrap();
+        let requests = parse_waiting_requests(&pending.items);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].kind, InputKind::UserInput);
+        assert_eq!(requests[1].kind, InputKind::Approval);
+        let cards = parse_waiting_cards(&pending.items);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].item_id, "turn-item:key");
+        for (id, waiting) in [
+            ("turn-item:done", false),
+            ("turn-item:key", true),
+            ("q", true),
+            ("a", true),
+        ] {
+            let found = read_pending(Some(id), read).unwrap();
+            assert_eq!(found.items.len(), usize::from(waiting));
+        }
+    }
+
+    #[test]
+    fn incomplete_activity_cannot_hide_a_question_or_its_newer_resolution() {
+        let page = |positions: &[i64]| {
+            let items: Vec<_> = positions.iter().map(|pos| {
+                if *pos == 0 {
+                    json!({"position":pos,"type":"user_input_request","itemId":"turn-item:q","status":"waiting"})
+                } else {
+                    json!({"position":pos,"type":"tool_call"})
+                }
+            }).collect();
+            json!({"thread":{"itemCount":11},"items":items,"nextPosition":positions.last(),"hasMore":false})
+        };
+        let missing = page(&(1..=10).collect::<Vec<_>>());
+        let mut null = missing.clone();
+        null["earlierPosition"] = Value::Null;
+        let mut newest = page(&[2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        newest["earlierPosition"] = json!(2);
+        let mut accepted = Vec::new();
+        for (case, pages) in [
+            ("missing cursor", vec![missing]),
+            ("null cursor", vec![null]),
+            ("empty older page", vec![newest.clone(), page(&[])]),
+            ("gap between pages", vec![newest, page(&[0])]),
+            (
+                "gap within page",
+                vec![page(&[0, 2, 3, 4, 5, 6, 7, 8, 9, 10])],
+            ),
+            (
+                "missing newest",
+                vec![page(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])],
+            ),
+            ("empty page with positive count", vec![page(&[])]),
+        ] {
+            for target in [None, Some("q")] {
+                let mut replies = pages.iter();
+                if read_pending(target, |_| Ok(replies.next().unwrap().clone())).is_ok() {
+                    accepted.push((case, target));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted incomplete activity: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn empty_threads_and_complete_terminal_pages_can_prove_absence() {
+        for page in [
+            json!({"thread":{"itemCount":0},"items":[],"nextPosition":null,"hasMore":false}),
+            json!({"thread":{"itemCount":1},"items":[{"position":0,"type":"tool_call"}],
+                   "nextPosition":0,"hasMore":false,"earlierPosition":null}),
+        ] {
+            for target in [None, Some("q")] {
+                let pending = read_pending(target, |_| Ok(page.clone())).unwrap();
+                assert!(pending.items.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_activity_never_proves_resolution_or_returns_a_partial_list() {
+        let page = json!({"hasMore":false,"earlierPosition":5,"items":[
+            {"position":5,"type":"approval_request","itemId":"turn-item:a","status":"waiting"}
+        ]});
+        for target in [None, Some("q")] {
+            for next in [
+                Err(McpError::Unauthorized),
+                Err(McpError::Failed("offline".into())),
+                Ok(page.clone()),
+                Ok(json!({"hasMore":true,"items":[]})),
+                Ok(json!({"hasMore":false,"earlierPosition":4,"items":[]})),
+                Ok(json!({"hasMore":false,"items":[{"position":1,"type":"link_request"}]})),
+            ] {
+                let mut replies = [Ok(page.clone()), next].into_iter();
+                assert!(read_pending(target, |_| replies.next().unwrap()).is_err());
+            }
+        }
+    }
+
     #[test]
     fn a_waiting_question_has_the_request_id_its_event_carries() {
         let item = |kind: &str, tool: &str, updated: Option<&str>| {
@@ -1339,7 +1585,7 @@ mod tests {
             {"type": "user_input_request", "status": "completed", "itemId": "turn-item:runtime-request:x"},
             {"type": "secret_request", "status": "waiting", "itemId": "turn-item:secret-request:a"},
         ]});
-        let seen: Vec<(String, InputKind)> = parse_waiting_requests(&page)
+        let seen: Vec<(String, InputKind)> = parse_waiting_requests(&pending_page(page).items)
             .into_iter()
             .map(|r| (r.request_id, r.kind))
             .collect();
@@ -1366,7 +1612,7 @@ mod tests {
             {"type": "link_request", "status": "waiting", "itemId": "turn-item:link:c", "title": "Link", "runId": "r9"},
             {"type": "command_execution", "status": "waiting", "itemId": "x", "runId": "r9"},
         ]});
-        let cards = parse_waiting_cards(&page);
+        let cards = parse_waiting_cards(&pending_page(page).items);
         let seen: Vec<(&str, &str)> = cards
             .iter()
             .map(|c| (c.kind.as_str(), c.label.as_str()))

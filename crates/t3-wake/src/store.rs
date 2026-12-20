@@ -129,6 +129,8 @@ impl State {
     pub fn save(&mut self, path: &Path, now_ms: i64) -> io::Result<()> {
         self.wakes.retain(|w| {
             now_ms - w.sent_ms < KEEP_MS
+                // An incomplete pass can rediscover requests sent earlier in the same gap.
+                || (w.request_id.is_some() && self.gap_from_ms.is_some_and(|from| w.sent_ms >= from))
                 || w.recovery
                     .as_ref()
                     .is_some_and(|r| !matches!(r.phase, Phase::Escalated(_)))

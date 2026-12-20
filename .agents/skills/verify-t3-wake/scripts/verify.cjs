@@ -26,16 +26,21 @@ const streams = {
 };
 const occurredAt = new Date(Date.now() - 90_000).toISOString();
 
-function readTool(name, { threadId, afterPosition, view }) {
+function readTool(name, { threadId, afterPosition, beforePosition, view }) {
   if (name === "t3_thread_list") return { threads: [] };
   if (name === "list_thread_pull_requests") return { pullRequests: [] };
   assert.equal(name, "t3_thread_read");
   const thread = { threadId, title: "Sample", runCount: 2 };
   if (view === "activity") {
+    if (beforePosition === undefined) {
+      const recent = { position: 1, type: "tool_call", status: "completed", itemId: "turn-item:tool" };
+      return { thread, items: [recent], earlierPosition: 1, nextPosition: 1, hasMore: false };
+    }
+    assert.equal(beforePosition, 1);
     const item = threadId === "ask"
-      ? { type: "user_input_request", text: "Which job?" }
-      : { type: "approval_request", text: "Allow the job?" };
-    return { thread, items: [item] };
+      ? { type: "user_input_request", itemId: "turn-item:q1", text: "Which job?" }
+      : { type: "approval_request", itemId: "turn-item:a1", text: "Allow the job?" };
+    return { thread, items: [{ ...item, position: 0, status: "waiting" }], nextPosition: 0, hasMore: true };
   }
   const items = afterPosition === -1 && threadId === "ask"
     ? [{ type: "user_message", text: "driver: sample/conv-1" }]

@@ -25,7 +25,7 @@ More than 6 ordinary wakes for one thread in an hour become one notice. Later st
 
 A parked completion skips the wake when the thread has at least one PR, all PRs are merged or closed, at least one of them was opened and closed within the run (GitHub's `createdAt` and `closedAt` between the run's `startedAt` and `completedAt` in T3), and the complete final message has no question or blocker. Neither T3 nor GitHub says which run a PR belongs to, so a PR opened before the run, or closed before or after it, cannot vouch for the report and the bot is woken. That includes an earlier run's PR merged during this run, so such a merge costs one extra wake. A run whose times t3-wake cannot read wakes too. A `?` outside a URL, uppercase `NEEDS`, or `blocked` or `blocker` in any case keeps the wake. Missing, blank or truncated reports and failures still wake the bot. The skip log includes the PRs and the last 160 characters of the report.
 
-After a failed poll or a `truncated` poll, t3-wake lists the threads whose latest run settled since the last clean tick, plus the questions still waiting, and decides each as if the feed had delivered it. A stop already sent is skipped. The log line is `reconcile since=… queued=… complete=…`.
+After a failed or `truncated` poll, t3-wake checks up to 24 hours of recent settled runs. It also recovers still-waiting questions and approvals updated since the last clean tick, even if the outage lasts longer. It keeps delivery records for those requests until the gap closes so retries and restarts skip work already sent. In `reconcile since=… queued=… complete=…`, `since` is the cutoff for settled runs.
 
 ## Migrating routes
 

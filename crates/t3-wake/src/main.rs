@@ -152,7 +152,7 @@ fn run() -> Result<(), String> {
             }
         }
         if clean {
-            match reconcile_gap(&mcp, &routes, &mut state, &mut attempts) {
+            match reconcile_gap(&mcp, &routes, &mut state, &mut attempts, tick_ms) {
                 Ok(()) => {}
                 Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
                 Err(why) => log!("reconcile failed, will retry: {why}"),
@@ -210,7 +210,7 @@ struct Quiet {
 
 /// Finds runs that wait on a card a person must answer (a secret, a link, a handoff, feedback).
 /// T3 sends no event for those and counts them in no pending request, so each tick lists live
-/// threads and reads the newest activity of a thread once its item count has held still for a
+/// threads and reads the activity of a thread once its item count has held still for a
 /// tick: a run waiting on a card adds nothing until it is answered.
 fn scan_cards(
     mcp: &Mcp,
@@ -275,16 +275,17 @@ fn reconcile_gap(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
+    now: i64,
 ) -> Result<(), McpError> {
     let Some(from) = state.gap_from_ms else {
         return Ok(());
     };
-    let since = (from - RECONCILE_MARGIN_MS).max(now_ms() - RECONCILE_MAX_MS);
+    let runs_since = (from - RECONCILE_MARGIN_MS).max(now - RECONCILE_MAX_MS);
     let queued_before = state.outbox.len();
-    let complete = reconcile(mcp, routes, state, attempts, since)?;
+    let complete = reconcile(mcp, routes, state, attempts, runs_since, from)?;
     log!(
         "reconcile since={} queued={} complete={complete}",
-        format_iso(since),
+        format_iso(runs_since),
         state.outbox.len().saturating_sub(queued_before)
     );
     if complete {
@@ -298,10 +299,11 @@ fn reconcile(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
-    since_ms: i64,
+    runs_since: i64,
+    gap_from: i64,
 ) -> Result<bool, McpError> {
     let mut complete = true;
-    for thread in mcp.list_threads(&["completed", "failed"], Some(since_ms))? {
+    for thread in mcp.list_threads(&["completed", "failed"], Some(runs_since))? {
         let Some(run_id) = thread.latest_run_id.clone() else {
             continue;
         };
@@ -314,7 +316,7 @@ fn reconcile(
         }
         let key = format!("reconcile:{}", thread.thread_id);
         let settled_ms = match mcp.run_settled_ms(&thread.thread_id, &run_id) {
-            Ok(Some(ms)) if ms >= since_ms => ms,
+            Ok(Some(ms)) if ms >= runs_since => ms,
             Ok(_) => continue,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
             Err(why) => {
@@ -344,16 +346,17 @@ fn reconcile(
             Ok(requests) => requests,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
             Err(why) => {
-                let (key, why) = (
-                    format!("reconcile:{}", thread.thread_id),
-                    format!("requests unreadable: {why}"),
+                log!(
+                    "reconcile thread={} requests unreadable: {why}",
+                    thread.thread_id
                 );
-                complete &= give_up_or_retry(state, attempts, &key, &thread.thread_id, &why);
+                complete = false;
                 continue;
             }
         };
         for request in requests {
-            if request.updated_ms.is_some_and(|ms| ms < since_ms) {
+            // A still-waiting request can outlast the bounded history of settled runs.
+            if request.updated_ms.is_some_and(|ms| ms < gap_from) {
                 continue;
             }
             let wake_kind = match request.kind {
@@ -620,7 +623,7 @@ fn add_facts(mcp: &Mcp, event: &Event, facts: &mut Facts) {
             Ok(snapshot) => *facts = snapshot.facts,
             Err(why) => missing("last message", &why),
         },
-        EventKind::NeedsInput { kind, .. } => match mcp.request(thread, kind) {
+        EventKind::NeedsInput { kind, request_id } => match mcp.request(thread, request_id, kind) {
             Ok((title, request)) => {
                 facts.title = title;
                 facts.request = request;
@@ -834,9 +837,8 @@ fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
             wake.project_id = project;
         }
         let stands = match wake.request_id.as_deref() {
-            Some(card) if decide::is_card_request(card) => match mcp.waiting_cards(&wake.thread_id)
-            {
-                Ok(cards) => cards.iter().any(|c| c.item_id == card),
+            Some(id) => match mcp.still_waiting(&wake.thread_id, id) {
+                Ok(waiting) => waiting,
                 Err(why) => {
                     log!(
                         "cap thread={} held {kind} will retry: {why}",
@@ -1149,20 +1151,10 @@ fn acted(mcp: &Mcp, record: &WakeRecord) -> Result<bool, McpError> {
         return Ok(true);
     }
     if let Some(request) = &record.request_id {
-        if decide::is_card_request(request) {
-            return Ok(!mcp
-                .waiting_cards(&record.thread_id)?
-                .iter()
-                .any(|c| &c.item_id == request));
-        }
-        if thread.pending_request_count == 0 {
+        if !decide::is_card_request(request) && thread.pending_request_count == 0 {
             return Ok(true);
         }
-        return Ok(record.recovery.is_some()
-            && !mcp
-                .waiting_requests(&record.thread_id)?
-                .iter()
-                .any(|r| &r.request_id == request));
+        return Ok(!mcp.still_waiting(&record.thread_id, request)?);
     }
     let run = record.recovery.as_ref().and_then(|r| r.run_id.as_deref());
     Ok(thread.active_run_id.is_some()
@@ -1385,9 +1377,14 @@ mod tests {
         up: Arc<AtomicBool>,
         truncated: Arc<AtomicBool>,
         just_settled: Arc<AtomicBool>,
+        stuck_activity: Arc<AtomicBool>,
     }
 
     fn fake_t3() -> FakeT3 {
+        fake_t3_with_request("user_input_request", None)
+    }
+
+    fn fake_t3_with_request(kind: &'static str, at: Option<i64>) -> FakeT3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let (up, truncated, just_settled) = (
@@ -1395,6 +1392,8 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
+        let stuck_activity = Arc::new(AtomicBool::new(false));
+        let stuck = stuck_activity.clone();
         let (is_up, is_truncated, is_just_settled) =
             (up.clone(), truncated.clone(), just_settled.clone());
         thread::spawn(move || {
@@ -1425,6 +1424,9 @@ mod tests {
                         &request,
                         is_truncated.load(Ordering::SeqCst),
                         is_just_settled.load(Ordering::SeqCst),
+                        stuck.load(Ordering::SeqCst),
+                        kind,
+                        at,
                     );
                     (
                         "200 OK",
@@ -1445,13 +1447,22 @@ mod tests {
             up,
             truncated,
             just_settled,
+            stuck_activity,
         }
     }
 
-    fn answer(request: &Value, truncated: bool, just_settled: bool) -> Value {
+    fn answer(
+        request: &Value,
+        truncated: bool,
+        just_settled: bool,
+        stuck: bool,
+        kind: &str,
+        at: Option<i64>,
+    ) -> Value {
         let tool_text =
             |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}]});
-        let settled_at = format_iso(now_ms() - if just_settled { 0 } else { 60_000 });
+        let settled_at =
+            format_iso(at.unwrap_or_else(|| now_ms() - if just_settled { 0 } else { 60_000 }));
         let params = &request["params"];
         let args = &params["arguments"];
         let thread = args["threadId"].as_str().unwrap_or_default();
@@ -1477,6 +1488,18 @@ mod tests {
                 "list_thread_pull_requests" if report_thread => tool_text(json!({
                     "pullRequests": [{"repository": "org/repo", "number": 7, "state": "merged"}]
                 })),
+                "t3_thread_read"
+                    if args["view"] == "activity"
+                        && thread == "t-2"
+                        && (args["beforePosition"].is_null() || stuck) =>
+                {
+                    tool_text(json!({
+                        "hasMore":false,"earlierPosition":1,"items":[
+                            {"position":1,"type":"user_input_request","itemId":"turn-item:other",
+                             "status":"completed","text":"Wrong question"}
+                        ]
+                    }))
+                }
                 "t3_thread_read" if report_thread => {
                     let run = format!("run:thread:{thread}:ordinal:3");
                     let item = if args["afterPosition"].is_null() {
@@ -1499,12 +1522,12 @@ mod tests {
                 _ => {
                     let activity = args["view"] == "activity";
                     let item = if activity {
-                        json!({"type": "user_input_request", "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
+                        json!({"position": 0, "type": kind, "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
                     } else {
                         json!({"type": "assistant_message", "runId": RUN, "text": "Two questions for the owner."})
                     };
                     tool_text(
-                        json!({"thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": settled_at}], "items": [item]}),
+                        json!({"hasMore": false, "thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": settled_at}], "items": [item]}),
                     )
                 }
             },
@@ -1537,7 +1560,7 @@ mod tests {
     }
 
     fn reconcile_now(mcp: &Mcp, state: &mut State) {
-        reconcile_gap(mcp, &routes(), state, &mut HashMap::new()).unwrap();
+        reconcile_gap(mcp, &routes(), state, &mut HashMap::new(), now_ms()).unwrap();
     }
 
     fn queued(state: &State) -> Vec<(WakeKind, &str, &str)> {
@@ -1587,6 +1610,116 @@ mod tests {
         state.mark_gap(now_ms());
         reconcile_now(&mcp, &mut state);
         assert_eq!(state.outbox.len(), 2, "a second pass must not wake again");
+    }
+
+    #[test]
+    fn gap_requests_outlive_the_settled_run_window() {
+        let updated = 1_700_000_000_000;
+        let from = updated - 10_000;
+        let routes = Routes {
+            approval: Some("bot-approval".into()),
+            ..routes()
+        };
+        let config = scratch("gap-requests");
+        for (kind, expected, bot) in [
+            ("user_input_request", WakeKind::Question, "bot-lead"),
+            ("approval_request", WakeKind::Approval, "bot-approval"),
+        ] {
+            let t3 = fake_t3_with_request(kind, Some(updated));
+            let mcp = Mcp::new(t3.url, "token".into());
+            for age in [
+                24 * HOUR_MS - 1,
+                24 * HOUR_MS,
+                24 * HOUR_MS + 1,
+                25 * HOUR_MS,
+            ] {
+                let mut state = State::default();
+                state.mark_gap(from);
+                let now = updated + age;
+                let read = |state: &mut State| {
+                    reconcile_gap(&mcp, &routes, state, &mut HashMap::new(), now).unwrap();
+                };
+                t3.stuck_activity.store(true, Ordering::SeqCst);
+                read(&mut state);
+                assert_eq!(state.gap_from_ms, Some(from));
+                state.save(&config.state_path, now).unwrap();
+                let mut state = State::load(&config.state_path).unwrap();
+                t3.stuck_activity.store(false, Ordering::SeqCst);
+                read(&mut state);
+                assert_eq!(state.gap_from_ms, None);
+                let mut want = vec![];
+                if age <= 24 * HOUR_MS {
+                    want.push((WakeKind::Parked, "t-1", "bot-lead"));
+                }
+                want.push((expected, "t-2", bot));
+                assert_eq!(queued(&state), want, "{kind} at age {age}");
+            }
+            let mut state = State::default();
+            state.mark_gap(updated + 1);
+            reconcile_gap(
+                &mcp,
+                &routes,
+                &mut state,
+                &mut HashMap::new(),
+                updated + HOUR_MS,
+            )
+            .unwrap();
+            assert_eq!(queued(&state), [(WakeKind::Parked, "t-1", "bot-lead")]);
+        }
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn gap_request_receipts_survive_retention_only_until_the_gap_closes() {
+        let config = scratch("gap-retention");
+        let from = 1_700_000_000_000;
+        let now = from + 9 * 24 * HOUR_MS;
+        let mut state = State::default();
+        state.mark_gap(from);
+        for (id, request, sent) in [
+            ("before", Some("old"), from - 1),
+            ("stop", None, from),
+            ("question", Some("q"), from),
+            ("approval", Some("a"), from + 1),
+        ] {
+            state.add_wake(WakeRecord {
+                send_id: id.into(),
+                request_id: request.map(str::to_owned),
+                sent_ms: sent,
+                event_ms: sent,
+                ..WakeRecord::default()
+            });
+        }
+        state.save(&config.state_path, now).unwrap();
+        let mut state = State::load(&config.state_path).unwrap();
+        assert_eq!(state.wakes.len(), 2);
+        assert!(state.already_sent("question") && state.already_sent("approval"));
+        state.gap_from_ms = None;
+        state.save(&config.state_path, now).unwrap();
+        assert!(state.wakes.is_empty());
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn stalled_activity_keeps_the_gap_until_the_exact_question_can_be_recovered() {
+        let t3 = fake_t3();
+        let mcp = Mcp::new(t3.url, "token".into());
+        let mut state = State::default();
+        let mut attempts = HashMap::new();
+        let since = now_ms() - 600_000;
+        state.mark_gap(since);
+        t3.stuck_activity.store(true, Ordering::SeqCst);
+        for _ in 0..=MAX_ATTEMPTS {
+            reconcile_gap(&mcp, &routes(), &mut state, &mut attempts, now_ms()).unwrap();
+            assert_eq!(state.gap_from_ms, Some(since));
+            assert_eq!(queued(&state), [(WakeKind::Parked, "t-1", "bot-lead")]);
+        }
+        t3.stuck_activity.store(false, Ordering::SeqCst);
+        reconcile_now(&mcp, &mut state);
+        assert_eq!(state.gap_from_ms, None);
+        assert_eq!(state.outbox.len(), 2);
+        assert!(state.outbox[1].wake.text.contains("A or B?"));
+        assert!(!state.outbox[1].wake.text.contains("Wrong question"));
     }
 
     #[test]
