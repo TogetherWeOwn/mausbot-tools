@@ -809,7 +809,7 @@ pub fn bundle_send_id(member_ids: &[&str]) -> String {
     hashed_id("bundle", &member_ids.join("\u{1f}"))
 }
 
-fn hashed_id(prefix: &str, material: &str) -> String {
+pub(crate) fn hashed_id(prefix: &str, material: &str) -> String {
     let a = fnv1a(material.as_bytes(), 0xcbf2_9ce4_8422_2325);
     let b = fnv1a(material.as_bytes(), 0x9e37_79b9_7f4a_7c15);
     format!("t3w-{prefix}-{a:016x}{b:016x}")

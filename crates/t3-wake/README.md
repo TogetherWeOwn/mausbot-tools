@@ -68,7 +68,9 @@ Wakes for the same conversation go out together. The first stop waits until a mi
 
 ## Cards
 
-Some things a run waits for are cards in the thread's activity, not runtime requests: `secret_request`, `link_request`, `handoff_request` and `feedback_request`. T3 sends no event for them and counts them in no `pendingRequestCount`, and the run stays `running` while one waits (a secret card for up to an hour). So every tick t3-wake lists the threads with a run in flight (`t3_thread_list`, statuses `running` and `waiting`, no subagents), and once a thread's item count has held still for a tick it reads that thread's newest activity once. Each card still `waiting` is a question: it wakes the routed bot at once, one wake per card (`decision thread=… card=secret_request item=… -> wake(question)`).
+A run can wait on a `secret_request`, `link_request`, `handoff_request` or `feedback_request` card without generating an event or increasing `pendingRequestCount`. Each tick, t3-wake checks running and waiting threads for cards, skips subagents and leaves already scanned threads alone while their item count stays the same. Each waiting card wakes the routed bot once as a question.
+
+Long activity histories can take several ticks. Card discovery, gap recovery and checks for a specific request share a limit of eight activity pages per thread and 64 overall per tick. The scan saves positions and request IDs in `state.json` so it can resume after a restart. It checks new activity first and refreshes older waiting items before using them. An incomplete scan cannot establish that a request was answered.
 
 T3 shows only a card's label (its title) and status. It does not expose a secret's reason, delivery kind or fields, and no value ever passes through t3-wake. The wake carries the label, the run's last message, and for a secret one routing rule, first match wins:
 
