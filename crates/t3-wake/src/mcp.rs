@@ -586,6 +586,52 @@ struct Pending {
     items: Vec<Value>,
 }
 
+// Unlike the messages view, activity has a dense, zero-based position for every
+// visible item. Validate the whole page before trusting even an exact match:
+// a missing newer item could resolve an older waiting copy.
+fn activity_page(page: &Value, before: Option<i64>) -> Result<(&[Value], Option<i64>), McpError> {
+    let incomplete = || McpError::Failed("incomplete activity page".into());
+    let items = page["items"].as_array().ok_or_else(incomplete)?;
+    let more = page["hasMore"].as_bool().ok_or_else(incomplete)?;
+    let count = match page["thread"].get("itemCount") {
+        Some(n) => Some(n.as_i64().ok_or_else(incomplete)?),
+        None => None,
+    };
+    let Some(last) = items.last() else {
+        if before.is_some()
+            || count.is_some_and(|n| n != 0)
+            || more
+            || !page["nextPosition"].is_null()
+            || !page["earlierPosition"].is_null()
+        {
+            return Err(incomplete());
+        }
+        return Ok((items, None));
+    };
+    if !page["nextPosition"].is_null() && page["nextPosition"] != last["position"] {
+        return Err(incomplete());
+    }
+
+    let mut end = before.or(count);
+    for item in items.iter().rev() {
+        let pos = item["position"].as_i64().ok_or_else(incomplete)?;
+        if pos < 0 || end.is_some_and(|n| pos.checked_add(1) != Some(n)) {
+            return Err(incomplete());
+        }
+        end = Some(pos);
+    }
+    // hasMore can point toward newer items on a backward read. Only reaching
+    // position zero proves there is no older activity.
+    let start = end.ok_or_else(incomplete)?;
+    if start == 0 && page["earlierPosition"].is_null() && (!more || before.is_some()) {
+        Ok((items, None))
+    } else if start > 0 && page["earlierPosition"].as_i64() == Some(start) {
+        Ok((items, Some(start)))
+    } else {
+        Err(incomplete())
+    }
+}
+
 // Activity pages arrive newest first, with items oldest first within a page.
 // A newer resolution must hide an older waiting copy of the same request.
 fn read_pending(
@@ -601,19 +647,8 @@ fn read_pending(
         if before.is_none() {
             pending.title = title_of(&page);
         }
-        let items = page["items"].as_array().ok_or_else(incomplete)?;
-        if let Some(next) = page["nextPosition"].as_i64()
-            && items.last().and_then(|item| item["position"].as_i64()) != Some(next)
-        {
-            return Err(incomplete());
-        }
-        let mut upper = before;
+        let (items, earlier) = activity_page(&page, before)?;
         for item in items.iter().rev() {
-            let pos = item["position"].as_i64().ok_or_else(incomplete)?;
-            if pos < 0 || upper.is_some_and(|end| pos >= end) {
-                return Err(incomplete());
-            }
-            upper = Some(pos);
             let kind = item["type"].as_str().ok_or_else(incomplete)?;
             let card = CARD_TYPES.contains(&kind);
             if !card && !matches!(kind, "user_input_request" | "approval_request") {
@@ -636,21 +671,11 @@ fn read_pending(
             }
         }
 
-        // hasMore describes newer items on a backward read. Only earlierPosition
-        // is the exclusive cursor for older activity, even when hasMore is false.
-        let more = page["hasMore"].as_bool().ok_or_else(incomplete)?;
-        if page["earlierPosition"].is_null() {
-            if more && (before.is_none() || upper != Some(0)) {
-                return Err(incomplete());
-            }
+        if earlier.is_none() {
             pending.items.reverse();
             return Ok(pending);
         }
-        let earlier = page["earlierPosition"].as_i64().ok_or_else(incomplete)?;
-        if items.is_empty() || Some(earlier) != upper {
-            return Err(incomplete());
-        }
-        before = Some(earlier);
+        before = earlier;
     }
     Err(McpError::Failed("activity page limit reached".into()))
 }
@@ -1459,6 +1484,66 @@ mod tests {
         ] {
             let found = read_pending(Some(id), read).unwrap();
             assert_eq!(found.items.len(), usize::from(waiting));
+        }
+    }
+
+    #[test]
+    fn incomplete_activity_cannot_hide_a_question_or_its_newer_resolution() {
+        let page = |positions: &[i64]| {
+            let items: Vec<_> = positions.iter().map(|pos| {
+                if *pos == 0 {
+                    json!({"position":pos,"type":"user_input_request","itemId":"turn-item:q","status":"waiting"})
+                } else {
+                    json!({"position":pos,"type":"tool_call"})
+                }
+            }).collect();
+            json!({"thread":{"itemCount":11},"items":items,"nextPosition":positions.last(),"hasMore":false})
+        };
+        let missing = page(&(1..=10).collect::<Vec<_>>());
+        let mut null = missing.clone();
+        null["earlierPosition"] = Value::Null;
+        let mut newest = page(&[2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        newest["earlierPosition"] = json!(2);
+        let mut accepted = Vec::new();
+        for (case, pages) in [
+            ("missing cursor", vec![missing]),
+            ("null cursor", vec![null]),
+            ("empty older page", vec![newest.clone(), page(&[])]),
+            ("gap between pages", vec![newest, page(&[0])]),
+            (
+                "gap within page",
+                vec![page(&[0, 2, 3, 4, 5, 6, 7, 8, 9, 10])],
+            ),
+            (
+                "missing newest",
+                vec![page(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])],
+            ),
+            ("empty page with positive count", vec![page(&[])]),
+        ] {
+            for target in [None, Some("q")] {
+                let mut replies = pages.iter();
+                if read_pending(target, |_| Ok(replies.next().unwrap().clone())).is_ok() {
+                    accepted.push((case, target));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted incomplete activity: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn empty_threads_and_complete_terminal_pages_can_prove_absence() {
+        for page in [
+            json!({"thread":{"itemCount":0},"items":[],"nextPosition":null,"hasMore":false}),
+            json!({"thread":{"itemCount":1},"items":[{"position":0,"type":"tool_call"}],
+                   "nextPosition":0,"hasMore":false,"earlierPosition":null}),
+        ] {
+            for target in [None, Some("q")] {
+                let pending = read_pending(target, |_| Ok(page.clone())).unwrap();
+                assert!(pending.items.is_empty());
+            }
         }
     }
 
