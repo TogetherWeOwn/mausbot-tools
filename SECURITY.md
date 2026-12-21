@@ -25,8 +25,8 @@ A tool runs as one user on one machine and trusts that user's config directory (
   check elsewhere often means the cited lines cannot do what the report says.
 - Rate severity by what the attacker gains: reading the token, waking a bot they should not reach, or suppressing wakes.
 - Check the reported commit against `main`. Reports often trail fixes.
-- Prove a finding with a failing test at the lowest layer that shows it, as
-  [Verifying](AGENTS.md#verifying) describes. Do not run a PoC against
+- Prove a finding with a failing test at the lowest layer that shows it.
+  Do not run a PoC against
   the real config directory under `~/.config/` or any live environment; use a dev server on seeded data.
 - Treat report attachments as untrusted. Extract them into an empty directory
   outside the worktree and read PoCs before running anything.
