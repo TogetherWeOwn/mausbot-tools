@@ -1,6 +1,6 @@
 const fs = require("node:fs");
 
-const RELEASE_VERSION_FILES = ["t3-wake", "omb-board", "t3-dispatch", "omb-doctor", "safe-archive-guard"].flatMap((name) => [
+const RELEASE_VERSION_FILES = ["t3-wake", "omb-board", "omb-doctor", "safe-archive-guard"].flatMap((name) => [
   { path: `crates/${name}/Cargo.toml`, kind: "cargo-toml" },
   { path: "Cargo.lock", kind: "lock-package", name },
 ]);
