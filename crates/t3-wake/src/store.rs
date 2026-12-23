@@ -10,6 +10,8 @@ use crate::decide::{Cap, Routes, Wake, WakeKind, cap};
 
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
+const REUSE_MS: i64 = KEEP_MS;
+pub const ALERT_THREAD: &str = "t3-wake";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WakeRecord {
@@ -88,6 +90,8 @@ pub struct Conversation {
     pub thread_id: String,
     pub conversation_id: String,
     pub used_ms: i64,
+    #[serde(default)]
+    pub single_use: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,7 +141,8 @@ impl State {
                     .as_ref()
                     .is_some_and(|r| !matches!(r.phase, Phase::Escalated(_)))
         });
-        self.conversations.retain(|c| now_ms - c.used_ms < KEEP_MS);
+        self.conversations
+            .retain(|c| c.thread_id != ALERT_THREAD || now_ms - c.used_ms < KEEP_MS);
         let keep_from = day_of(now_ms - KEEP_MS);
         self.counts.retain(|day, _| *day >= keep_from);
         self.checkpoint(path)
@@ -253,29 +258,44 @@ impl State {
             .collect()
     }
 
-    pub fn conversation_for(&self, bot: &str, thread_id: &str) -> Option<&str> {
+    pub fn conversation_for(&self, bot: &str, thread_id: &str, now_ms: i64) -> Option<&str> {
         self.conversations
             .iter()
-            .find(|c| c.bot == bot && c.thread_id == thread_id)
+            .find(|c| {
+                !c.single_use
+                    && c.bot == bot
+                    && c.thread_id == thread_id
+                    && now_ms - c.used_ms < REUSE_MS
+            })
             .map(|c| c.conversation_id.as_str())
     }
 
-    pub fn remember_conversation(&mut self, bot: &str, thread_id: &str, id: &str, now_ms: i64) {
+    pub fn remember_conversation(&mut self, used: Conversation) {
         match self
             .conversations
             .iter_mut()
-            .find(|c| c.bot == bot && c.thread_id == thread_id)
+            .find(|c| c.conversation_id == used.conversation_id && c.thread_id == used.thread_id)
         {
-            Some(known) => {
-                known.conversation_id = id.to_owned();
-                known.used_ms = now_ms;
-            }
-            None => self.conversations.push(Conversation {
-                bot: bot.to_owned(),
-                thread_id: thread_id.to_owned(),
-                conversation_id: id.to_owned(),
-                used_ms: now_ms,
-            }),
+            Some(known) => known.used_ms = used.used_ms,
+            None => self.conversations.push(used),
+        }
+    }
+
+    /// A bot may start a thread from a conversation t3-wake opened for another one. The
+    /// conversation then serves both, and is finished once both are.
+    pub fn share_conversation(&mut self, id: &str, thread_id: &str) {
+        let serves = |c: &&Conversation| c.conversation_id == id;
+        let Some(opened) = self.conversations.iter().find(serves) else {
+            return;
+        };
+        let shared = Conversation {
+            thread_id: thread_id.to_owned(),
+            single_use: true,
+            ..opened.clone()
+        };
+        let mut known = self.conversations.iter().filter(serves);
+        if !known.any(|c| c.thread_id == thread_id) {
+            self.conversations.push(shared);
         }
     }
 
@@ -481,16 +501,48 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn opened(thread: &str, id: &str, used_ms: i64) -> Conversation {
+        Conversation {
+            bot: "bot-a".into(),
+            thread_id: thread.into(),
+            conversation_id: id.into(),
+            used_ms,
+            single_use: false,
+        }
+    }
+
     #[test]
     fn a_dedicated_conversation_is_reused_per_bot_and_thread_only() {
         let mut state = State::default();
-        state.remember_conversation("bot-a", "t1", "conv-1", 10);
-        assert_eq!(state.conversation_for("bot-a", "t1"), Some("conv-1"));
-        assert_eq!(state.conversation_for("bot-a", "t2"), None);
-        assert_eq!(state.conversation_for("bot-b", "t1"), None);
-        state.remember_conversation("bot-a", "t1", "conv-1", 20);
-        assert_eq!(state.conversations.len(), 1);
-        assert_eq!(state.conversations[0].used_ms, 20);
+        state.remember_conversation(opened("t1", "conv-1", 10));
+        assert_eq!(state.conversation_for("bot-a", "t1", 20), Some("conv-1"));
+        assert_eq!(state.conversation_for("bot-a", "t2", 20), None);
+        assert_eq!(state.conversation_for("bot-b", "t1", 20), None);
+        state.remember_conversation(opened("t1", "conv-1", 20));
+        assert_eq!(state.conversations, [opened("t1", "conv-1", 20)]);
+    }
+
+    #[test]
+    fn a_long_unused_conversation_is_not_reused_but_stays_known_until_it_is_archived() {
+        let dir = std::env::temp_dir().join(format!("t3-wake-ledger-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut state = State::default();
+        state.remember_conversation(opened("t1", "conv-1", 0));
+        state.remember_conversation(opened(ALERT_THREAD, "conv-alert", 0));
+        state.save(&path, KEEP_MS - 1).unwrap();
+        assert_eq!(state.conversations.len(), 2);
+
+        state.save(&path, KEEP_MS).unwrap();
+        let mut state = State::load(&path).unwrap();
+        assert_eq!(state.conversations, [opened("t1", "conv-1", 0)]);
+        assert_eq!(state.conversation_for("bot-a", "t1", KEEP_MS), None);
+        state.remember_conversation(opened("t1", "conv-2", KEEP_MS));
+        assert_eq!(
+            state.conversation_for("bot-a", "t1", KEEP_MS),
+            Some("conv-2")
+        );
+        assert_eq!(state.conversations.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -498,6 +550,14 @@ mod tests {
         let old = r#"{"cursors":{},"wakes":[],"last_logged_day":null,"last_auth_alert_day":null,"counts":{}}"#;
         let state: State = serde_json::from_str(old).unwrap();
         assert!(state.conversations.is_empty() && state.held.is_empty());
+    }
+
+    #[test]
+    fn a_conversation_saved_before_fresh_ones_were_recorded_is_still_reused() {
+        let old = r#"{"cursors":{},"wakes":[],"last_logged_day":null,"last_auth_alert_day":null,"counts":{},
+            "conversations":[{"bot":"bot-a","thread_id":"t1","conversation_id":"conv-1","used_ms":10}]}"#;
+        let state: State = serde_json::from_str(old).unwrap();
+        assert_eq!(state.conversation_for("bot-a", "t1", 20), Some("conv-1"));
     }
 
     fn held_wake(thread: &str, ordinal: u32) -> Wake {

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::cli;
+use crate::store::FOLLOWUP_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task<'a> {
@@ -54,6 +56,76 @@ pub fn send(bot: &str, task: Task, send_id: &str, text: &str) -> Result<String, 
         Duration::from_secs(60),
     )?;
     conversation_id(&stdout)
+}
+
+pub enum Standing {
+    Idle,
+    /// Used in the last 30 minutes, or archiving now would drop a turn, a question or a hand-off.
+    InUse,
+    Archived,
+}
+
+// A bot's record runs to megabytes, so only what decides the standing is kept.
+#[derive(serde::Deserialize)]
+struct Record {
+    tasks: Vec<Conversation>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Conversation {
+    thread_id: String,
+    activity: Option<String>,
+    busy: Option<bool>,
+    waiting_for_teammates: Option<bool>,
+    updated_at: Option<i64>,
+    archived_at: Option<serde::de::IgnoredAny>,
+}
+
+impl Conversation {
+    fn standing(&self, now_ms: i64) -> Standing {
+        if self.archived_at.is_some() {
+            return Standing::Archived;
+        }
+        let idle = self.activity.as_deref() == Some("idle")
+            && self.busy == Some(false)
+            && self.waiting_for_teammates == Some(false)
+            && self.updated_at.is_some_and(|at| now_ms - at >= FOLLOWUP_MS);
+        if idle {
+            Standing::Idle
+        } else {
+            Standing::InUse
+        }
+    }
+}
+
+pub fn standings(
+    bot: &str,
+    now_ms: i64,
+    run: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<HashMap<String, Standing>, String> {
+    let reply = match run(&["bots", "get", bot, "--json"]) {
+        Err(why) if cli::not_found(&why) => return Ok(HashMap::new()),
+        reply => reply?,
+    };
+    let record: Record = serde_json::from_str(&reply)
+        .map_err(|e| format!("openmausbot printed no bot record: {e}"))?;
+    Ok(record
+        .tasks
+        .into_iter()
+        .map(|task| {
+            let standing = task.standing(now_ms);
+            (task.thread_id, standing)
+        })
+        .collect())
+}
+
+pub fn archive(
+    bot: &str,
+    ids: &[&str],
+    run: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    run(&[&["threads", "archive", bot], ids, &["--json"]].concat()).map(drop)
 }
 
 #[derive(serde::Deserialize)]

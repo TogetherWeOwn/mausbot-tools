@@ -5,7 +5,7 @@
 //! `Mcp-Name` header for calls that name a target.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ const PROTOCOL: &str = "2026-07-28";
 pub enum McpError {
     Deferred,
     Unauthorized,
+    ThreadNotFound,
     Failed(String),
 }
 
@@ -30,6 +31,7 @@ impl std::fmt::Display for McpError {
         match self {
             McpError::Deferred => write!(f, "activity scan will resume next tick"),
             McpError::Unauthorized => write!(f, "T3 rejected the token (401)"),
+            McpError::ThreadNotFound => write!(f, "T3 has no such thread"),
             McpError::Failed(why) => write!(f, "{why}"),
         }
     }
@@ -39,6 +41,7 @@ pub struct Mcp {
     agent: ureq::Agent,
     url: String,
     token: String,
+    deadline: Option<Instant>,
 }
 
 pub struct Poll {
@@ -110,7 +113,22 @@ impl Mcp {
             .timeout_global(Some(Duration::from_secs(25)))
             .build()
             .into();
-        Self { agent, url, token }
+        Self {
+            agent,
+            url,
+            token,
+            deadline: None,
+        }
+    }
+
+    /// The same connection, for calls that must all have ended by `deadline`.
+    pub fn until(&self, deadline: Instant) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            url: self.url.clone(),
+            token: self.token.clone(),
+            deadline: Some(deadline),
+        }
     }
 
     fn rpc(&self, method: &str, name: Option<&str>, mut params: Value) -> Result<Value, McpError> {
@@ -129,6 +147,10 @@ impl Mcp {
             .header("Mcp-Method", method);
         if let Some(name) = name {
             request = request.header("Mcp-Name", name);
+        }
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            request = request.config().timeout_global(Some(left)).build();
         }
         let mut response = request
             .send(body.to_string())
@@ -176,6 +198,9 @@ impl Mcp {
             .and_then(Value::as_str)
             .ok_or_else(|| McpError::Failed(format!("{tool}: no text content")))?;
         if result.get("isError") == Some(&Value::Bool(true)) {
+            if serde_json::from_str::<Value>(text).is_ok_and(|e| e["code"] == "thread_not_found") {
+                return Err(McpError::ThreadNotFound);
+            }
             return Err(McpError::Failed(format!("{tool}: {}", truncate(text, 200))));
         }
         serde_json::from_str(text).map_err(|e| McpError::Failed(format!("{tool}: {e}")))
@@ -1207,7 +1232,7 @@ fn read_snapshot(
         page = match read(cursor) {
             Ok(page) => page,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
-            Err(McpError::Failed(_) | McpError::Deferred) => break,
+            Err(_) => break,
         };
     }
     Ok(snapshot)

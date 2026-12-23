@@ -8,7 +8,7 @@ mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use clock::{day_of, format_iso, now_ms};
@@ -17,8 +17,11 @@ use decide::{
     WakeKind, bundle_send_id, bundle_text, cap, cap_notice, decide, held_still_stands,
 };
 use mcp::{ListedThread, Mcp, McpError};
-use openmausbot::{Directory, Task};
-use store::{FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord, days_to_log, summarize};
+use openmausbot::{Directory, Standing, Task};
+use store::{
+    ALERT_THREAD, Conversation, FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord,
+    days_to_log, summarize,
+};
 
 const STREAMS: [&str; 3] = [
     "thread.needs_input",
@@ -109,6 +112,7 @@ fn run() -> Result<(), String> {
         state.last_logged_day = Some(day_of(now_ms() - 86_400_000));
     }
     state.synced_ms.get_or_insert_with(now_ms);
+    let mut archive_due_ms = 0;
     loop {
         match config.routes() {
             Ok(fresh) => (routes, revision) = fresh,
@@ -195,6 +199,12 @@ fn run() -> Result<(), String> {
         }
         follow_up(&config, &mcp, &routes, &mut state, &bots, send);
         state.activity.end_tick(listed);
+        if now_ms() >= archive_due_ms {
+            archive_finished(&config, &mcp, &mut state, |args, limit| {
+                cli::run("openmausbot", args, limit)
+            });
+            archive_due_ms = now_ms() + ARCHIVE_EVERY_MS;
+        }
         report_days(&mut state);
         if !config.dry_run {
             let now = now_ms();
@@ -519,7 +529,12 @@ fn handle(
     if let Decision::Wake(wake) = &decision {
         if !routes.bots.is_empty() && wake.kind != WakeKind::Approval {
             match mcp.driver(&event.thread_id) {
-                Ok(driver) => snapshot.driver = driver,
+                Ok(driver) => {
+                    if let Some(id) = driver.as_ref().and_then(|d| d.conversation.as_deref()) {
+                        state.share_conversation(id, &event.thread_id);
+                    }
+                    snapshot.driver = driver;
+                }
                 Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
                 Err(why) if routes.escalation.is_some() => {
                     log!(
@@ -1046,7 +1061,7 @@ impl Target {
                 conversation: Some(id.to_owned()),
             };
         }
-        match state.conversation_for(bot, thread_id) {
+        match state.conversation_for(bot, thread_id, now_ms()) {
             Some(id) => Self {
                 to: "saved",
                 conversation: Some(id.to_owned()),
@@ -1081,8 +1096,14 @@ fn deliver(
         None => send(Task::New { title: &title() }),
     };
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
-    if target.to != "driver" && target.to != "fresh" {
-        state.remember_conversation(bot, thread_id, &conversation, now_ms());
+    if target.to != "driver" {
+        state.remember_conversation(Conversation {
+            bot: bot.to_owned(),
+            thread_id: thread_id.to_owned(),
+            conversation_id: conversation.clone(),
+            used_ms: now_ms(),
+            single_use: fresh,
+        });
     }
     Ok((conversation, target.to))
 }
@@ -1125,7 +1146,7 @@ fn alert_auth(
         state,
         routes.fresh_for(bot),
         bot,
-        "t3-wake",
+        ALERT_THREAD,
         None,
         || "T3: t3-wake alerts".to_owned(),
         |task| send(bot, task, &id, text),
@@ -1354,6 +1375,113 @@ fn recover(
     state.wakes[index].recovery = Some(r);
 }
 
+const ARCHIVE_EVERY_MS: i64 = 10 * 60_000;
+const ARCHIVE_BATCH: usize = 10;
+// Wakes wait for a pass, so every step gets only the time left until these.
+const ARCHIVE_READS: Duration = Duration::from_secs(5);
+const ARCHIVE_PASS: Duration = Duration::from_secs(10);
+// A batch takes about 3 s. One started later would be cut off.
+const ARCHIVE_LAST_START: Duration = Duration::from_secs(7);
+
+// Hash order differs between passes, so one cut short does not skip the same threads every time.
+fn archive_finished(
+    config: &Config,
+    mcp: &Mcp,
+    state: &mut State,
+    run: impl Fn(&[&str], Duration) -> Result<String, String>,
+) {
+    let started = Instant::now();
+    let mcp = mcp.until(started + ARCHIVE_READS);
+    let run = |args: &[&str]| run(args, ARCHIVE_PASS.saturating_sub(started.elapsed()));
+    let threads: HashSet<&str> = state
+        .conversations
+        .iter()
+        .map(|c| c.thread_id.as_str())
+        .filter(|thread| *thread != ALERT_THREAD)
+        .collect();
+    let mut finished = HashSet::new();
+    let mut unreadable = Vec::new();
+    for thread in threads {
+        if started.elapsed() >= ARCHIVE_READS {
+            break;
+        }
+        match mcp.thread_state(thread) {
+            Ok(t) if !t.settled && !t.archived => {}
+            Ok(_) | Err(McpError::ThreadNotFound) => {
+                finished.insert(thread);
+            }
+            Err(why) => unreadable.push(why),
+        }
+    }
+    if let Some(why) = unreadable.last() {
+        log!("archive unreadable threads={}: {why}", unreadable.len());
+    }
+    let needed: HashSet<&str> = state
+        .conversations
+        .iter()
+        .filter(|c| !finished.contains(c.thread_id.as_str()))
+        .map(|c| c.conversation_id.as_str())
+        .collect();
+    let mut ready: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for c in &state.conversations {
+        if !needed.contains(c.conversation_id.as_str()) {
+            ready.entry(&c.bot).or_default().insert(&c.conversation_id);
+        }
+    }
+    let mut done: HashSet<String> = HashSet::new();
+    for (bot, ids) in ready {
+        if started.elapsed() >= ARCHIVE_LAST_START {
+            break;
+        }
+        let standings = match openmausbot::standings(bot, now_ms(), run) {
+            Ok(standings) => standings,
+            Err(why) => {
+                log!("archive bot={bot} unreadable: {why}");
+                continue;
+            }
+        };
+        let (mut idle, mut gone) = (Vec::new(), 0);
+        for id in ids {
+            match standings.get(id) {
+                Some(Standing::Idle) => idle.push(id),
+                Some(Standing::InUse) => {}
+                Some(Standing::Archived) | None => {
+                    gone += 1;
+                    done.insert(id.to_owned());
+                }
+            }
+        }
+        if config.dry_run {
+            log!(
+                "dry-run would archive bot={bot} conversations={}",
+                idle.len()
+            );
+            continue;
+        }
+        let mut archived = 0;
+        for batch in idle.chunks(ARCHIVE_BATCH) {
+            if started.elapsed() >= ARCHIVE_LAST_START {
+                break;
+            }
+            match openmausbot::archive(bot, batch, run) {
+                Ok(()) => {
+                    archived += batch.len();
+                    done.extend(batch.iter().map(|id| (*id).to_owned()));
+                }
+                Err(why) => log!("archive bot={bot} failed: {why}"),
+            }
+        }
+        if archived + gone > 0 {
+            log!("archived bot={bot} conversations={archived} already_gone={gone}");
+        }
+    }
+    if !config.dry_run {
+        state
+            .conversations
+            .retain(|c| !done.contains(&c.conversation_id));
+    }
+}
+
 fn report_days(state: &mut State) {
     let Some(last) = state.last_logged_day.clone() else {
         return;
@@ -1378,7 +1506,13 @@ mod tests {
     #[test]
     fn a_fresh_bot_gets_a_new_conversation_even_when_one_is_saved() {
         let mut state = State::default();
-        state.remember_conversation("bot-e", "t-1", "conv-saved", 0);
+        state.remember_conversation(Conversation {
+            bot: "bot-e".into(),
+            thread_id: "t-1".into(),
+            conversation_id: "conv-saved".into(),
+            used_ms: now_ms(),
+            single_use: false,
+        });
         let normal = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), false);
         assert_eq!(normal.conversation.as_deref(), Some("conv-driver"));
         let saved = Target::pick(&state, "bot-e", "t-1", None, false);
@@ -1532,18 +1666,25 @@ mod tests {
                         json!({"thread": {"threadId": thread}, "items": [item], "nextPosition": 581}),
                     )
                 }
-                "list_thread_pull_requests" => {
+                "t3_thread_read" if matches!(thread, "t-deleted" | ALERT_THREAD) => {
+                    let failure = json!({"_tag": "OrchestratorMcpFailure", "code": "thread_not_found",
+                        "message": format!("Thread {thread} is no longer available.")});
+                    json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true})
+                }
+                name if name == "list_thread_pull_requests" || thread == "t-unreadable" => {
                     json!({"content": [{"type": "text", "text": "unavailable"}], "isError": true})
                 }
                 _ => {
                     let activity = args["view"] == "activity";
-                    let item = if activity {
+                    let item = if thread == "t-driven" && args["afterPosition"] == -1 {
+                        json!({"position": 0, "type": "user_message", "text": "driver: driver/conv-t-settled"})
+                    } else if activity {
                         json!({"position": 0, "type": kind, "status": "waiting", "itemId": "turn-item:runtime-request:runtime-request%3Aprovider%3Ar1", "text": "[{\"question\":\"A or B?\"}]", "updatedAt": settled_at})
                     } else {
                         json!({"type": "assistant_message", "runId": RUN, "text": "Two questions for the owner."})
                     };
                     tool_text(
-                        json!({"hasMore": false, "thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": settled_at}], "items": [item]}),
+                        json!({"hasMore": false, "thread": {"threadId": "t-1", "projectId": "p-1", "title": "Job", "status": "completed", "latestRunId": RUN, "activeRunId": null, "pendingRequestCount": 0, "pendingBackgroundTasks": [], "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3, "settled": thread == "t-settled", "archived": thread == "t-archived"}, "recentRuns": [{"runId": RUN, "status": "completed", "completedAt": settled_at}], "items": [item]}),
                     )
                 }
             },
@@ -2223,6 +2364,323 @@ mod tests {
             panic!("terminal")
         });
         fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_conversation_is_never_reused_and_all_but_the_drivers_are_archived() {
+        let config = scratch("fresh");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let mut routes = routes();
+        routes.bots.insert("driver".into(), "bot-driver".into());
+        routes.fresh.push("bot-lead".into());
+        let mut state = State::default();
+        let opened = std::cell::Cell::new(0);
+        let wake = |state: &mut State, routes: &Routes, via: Via| {
+            let mut queued = pending("t-settled", Some("p-1"));
+            queued.wake.via = Some(via);
+            if via == Via::Lead {
+                queued.wake.bot = "bot-lead".into();
+                queued.wake.conversation = None;
+            }
+            state.queue(queued);
+            flush_outbox(&config, &mcp, routes, state, |_, task, _, _| match task {
+                Task::Existing(id) => Ok(id.to_owned()),
+                Task::New { .. } => {
+                    opened.set(opened.get() + 1);
+                    Ok(format!("conv-{}", opened.get()))
+                }
+            });
+        };
+        wake(&mut state, &routes, Via::Driver);
+        wake(&mut state, &routes, Via::Lead);
+        wake(&mut state, &routes, Via::Lead);
+        routes.fresh.clear();
+        wake(&mut state, &routes, Via::Lead);
+        wake(&mut state, &routes, Via::Lead);
+        assert_eq!(
+            conversations(&state),
+            ["conv-1", "conv-2", "conv-3"],
+            "one per fresh wake, then one shared by the last two"
+        );
+
+        let bot = FakeBot::new(["conv-old", "conv-1", "conv-2", "conv-3"].map(task));
+        bot.pass(&config, &mut state);
+        assert_eq!(bot.archived(), ["conv-1", "conv-2", "conv-3"]);
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    struct FakeBot {
+        tasks: std::cell::RefCell<Vec<Value>>,
+        batches: std::cell::RefCell<Vec<usize>>,
+        archive_fails: std::cell::Cell<bool>,
+        limits: std::cell::RefCell<Vec<Duration>>,
+    }
+
+    fn task(id: &str) -> Value {
+        json!({"threadId": id, "activity": "idle", "busy": false, "waitingForTeammates": false,
+            "updatedAt": now_ms() - FOLLOWUP_MS, "title": "T3: Job"})
+    }
+
+    impl FakeBot {
+        fn new(tasks: impl IntoIterator<Item = Value>) -> Self {
+            Self {
+                tasks: std::cell::RefCell::new(tasks.into_iter().collect()),
+                batches: std::cell::RefCell::default(),
+                archive_fails: std::cell::Cell::new(false),
+                limits: std::cell::RefCell::default(),
+            }
+        }
+
+        fn run(&self, args: &[&str], limit: Duration) -> Result<String, String> {
+            self.limits.borrow_mut().push(limit);
+            thread::sleep(Duration::from_millis(20));
+            match args {
+                ["bots", "get", "bot-deleted", "--json"] => {
+                    Err("openmausbot exited exit status: 7".into())
+                }
+                ["bots", "get", bot, "--json"] => {
+                    Ok(json!({"id": bot, "tasks": *self.tasks.borrow()}).to_string())
+                }
+                ["threads", "archive", _, ids @ .., "--json"] => {
+                    self.batches.borrow_mut().push(ids.len());
+                    if self.archive_fails.get() {
+                        return Err("openmausbot timed out after 10s".into());
+                    }
+                    for task in self.tasks.borrow_mut().iter_mut() {
+                        if ids.contains(&task["threadId"].as_str().unwrap()) {
+                            task["archivedAt"] = json!(1);
+                        }
+                    }
+                    Ok(json!({"ok": true}).to_string())
+                }
+                _ => panic!("unexpected command {args:?}"),
+            }
+        }
+
+        fn archived(&self) -> Vec<String> {
+            let tasks = self.tasks.borrow();
+            let archived = tasks.iter().filter(|t| !t["archivedAt"].is_null());
+            archived
+                .map(|t| t["threadId"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        fn pass(&self, config: &Config, state: &mut State) {
+            let mcp = Mcp::new(fake_t3().url, "token".into());
+            archive_finished(config, &mcp, state, |args, limit| self.run(args, limit));
+        }
+    }
+
+    fn opened(threads: &[&str]) -> State {
+        let mut state = State::default();
+        for thread in threads {
+            state.remember_conversation(Conversation {
+                bot: "bot-lead".into(),
+                thread_id: (*thread).to_owned(),
+                conversation_id: format!("conv-{thread}"),
+                used_ms: now_ms(),
+                single_use: true,
+            });
+        }
+        state
+    }
+
+    #[test]
+    fn a_finished_threads_conversation_is_archived_and_an_open_or_unreadable_ones_is_kept() {
+        let threads = [
+            "t-settled",
+            "t-archived",
+            "t-deleted",
+            "t-1",
+            "t-unreadable",
+        ];
+        let mut state = opened(&threads);
+        let bot = FakeBot::new(threads.map(|t| task(&format!("conv-{t}"))));
+        bot.pass(&scratch("finished"), &mut state);
+        assert_eq!(
+            bot.archived(),
+            ["conv-t-settled", "conv-t-archived", "conv-t-deleted"]
+        );
+        assert_eq!(conversations(&state), ["conv-t-1", "conv-t-unreadable"]);
+    }
+
+    #[test]
+    fn a_conversation_also_named_as_the_driver_of_an_open_thread_is_kept_until_that_finishes_too() {
+        let config = scratch("shared");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        for fresh in [false, true] {
+            let mut routes = routes();
+            routes.bots.insert("driver".into(), "bot-lead".into());
+            if fresh {
+                routes.fresh.push("bot-lead".into());
+            }
+            let mut state = opened(&["t-settled"]);
+            state.conversations[0].single_use = fresh;
+            let stop = Event {
+                thread_id: "t-driven".into(),
+                ..settled("e-1", "t-1", 3)
+            };
+            for _ in 0..2 {
+                handle(&mcp, &routes, &mut state, &mut HashMap::new(), &stop).unwrap();
+            }
+            assert_eq!(
+                conversations(&state),
+                ["conv-t-settled"; 2],
+                "once per thread"
+            );
+            assert_eq!(
+                state.conversation_for("bot-lead", "t-driven", now_ms()),
+                None,
+                "an approval still gets a conversation of its own"
+            );
+            let bot = FakeBot::new([task("conv-t-settled")]);
+            bot.pass(&config, &mut state);
+            assert!(bot.archived().is_empty());
+
+            state.conversations[1].thread_id = "t-archived".into();
+            bot.pass(&config, &mut state);
+            assert_eq!(*bot.batches.borrow(), [1]);
+            assert!(state.conversations.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hung_thread_read_is_cut_off_and_tried_again_in_the_next_pass() {
+        let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mcp = Mcp::new(
+            format!("http://{}", hung.local_addr().unwrap()),
+            "token".into(),
+        );
+        let mut state = opened(&["t-settled", "t-archived"]);
+        let bot = FakeBot::new([]);
+        let started = Instant::now();
+        archive_finished(&scratch("hung"), &mcp, &mut state, |args, limit| {
+            bot.run(args, limit)
+        });
+        assert!(started.elapsed() < ARCHIVE_READS + Duration::from_secs(1));
+        assert_eq!(state.conversations.len(), 2);
+        assert!(bot.limits.borrow().is_empty());
+    }
+
+    #[test]
+    fn each_command_gets_only_what_is_left_of_the_pass() {
+        let mut state = opened(&["t-settled"]);
+        let bot = FakeBot::new([task("conv-t-settled")]);
+        bot.pass(&scratch("limits"), &mut state);
+        let limits = bot.limits.borrow();
+        let [get, archive] = limits[..] else {
+            panic!("{limits:?}")
+        };
+        assert!(get <= ARCHIVE_PASS);
+        assert!(archive <= get - Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_conversation_in_use_is_archived_only_once_it_is_idle() {
+        for (field, value) in [
+            ("activity", json!("waiting-on-you")),
+            ("busy", json!(true)),
+            ("waitingForTeammates", json!(true)),
+            ("waitingForTeammates", Value::Null),
+            ("updatedAt", json!(now_ms() - FOLLOWUP_MS + 60_000)),
+            ("updatedAt", Value::Null),
+        ] {
+            let mut state = opened(&["t-settled"]);
+            let mut in_use = task("conv-t-settled");
+            in_use[field] = value;
+            let bot = FakeBot::new([in_use]);
+            bot.pass(&scratch("in-use"), &mut state);
+            assert!(bot.archived().is_empty(), "{field}");
+            assert_eq!(conversations(&state), ["conv-t-settled"], "{field}");
+
+            bot.tasks.replace(vec![task("conv-t-settled")]);
+            bot.pass(&scratch("in-use"), &mut state);
+            assert_eq!(bot.archived(), ["conv-t-settled"], "{field}");
+            assert!(state.conversations.is_empty(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_failed_archive_is_tried_again_and_one_done_before_a_crash_is_just_forgotten() {
+        let config = scratch("retry");
+        let mut state = opened(&["t-settled"]);
+        let bot = FakeBot::new([task("conv-t-settled")]);
+        bot.archive_fails.set(true);
+        bot.pass(&config, &mut state);
+        assert_eq!(conversations(&state), ["conv-t-settled"]);
+
+        bot.archive_fails.set(false);
+        let mut crashed = opened(&["t-settled"]);
+        bot.pass(&config, &mut state);
+        assert_eq!(bot.archived(), ["conv-t-settled"]);
+        assert!(state.conversations.is_empty());
+
+        bot.pass(&config, &mut crashed);
+        assert_eq!(*bot.batches.borrow(), [1, 1], "not archived a second time");
+        assert!(crashed.conversations.is_empty());
+    }
+
+    #[test]
+    fn a_conversation_that_no_longer_exists_is_forgotten() {
+        let mut state = opened(&["t-settled", "t-archived"]);
+        state.conversations[1].bot = "bot-deleted".into();
+        let bot = FakeBot::new([task("conv-other")]);
+        bot.pass(&scratch("gone"), &mut state);
+        assert!(bot.batches.borrow().is_empty());
+        assert!(state.conversations.is_empty());
+    }
+
+    #[test]
+    fn many_conversations_are_archived_in_batches_of_ten() {
+        let mut state = State::default();
+        for n in 0..25 {
+            state.remember_conversation(Conversation {
+                conversation_id: format!("conv-{n}"),
+                ..opened(&["t-settled"]).conversations.remove(0)
+            });
+        }
+        let bot = FakeBot::new((0..25).map(|n| task(&format!("conv-{n}"))));
+        bot.pass(&scratch("batches"), &mut state);
+        assert_eq!(*bot.batches.borrow(), [10, 10, 5]);
+        assert_eq!(bot.archived().len(), 25);
+        assert!(state.conversations.is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_archives_and_forgets_nothing() {
+        let mut state = opened(&["t-settled", "t-archived"]);
+        let bot = FakeBot::new([task("conv-t-settled")]);
+        let config = Config {
+            dry_run: true,
+            ..scratch("dry-archive")
+        };
+        bot.pass(&config, &mut state);
+        assert!(bot.batches.borrow().is_empty());
+        assert_eq!(state.conversations.len(), 2);
+    }
+
+    #[test]
+    fn the_auth_alerts_conversation_is_never_archived() {
+        let config = scratch("alert");
+        for fresh in [false, true] {
+            let mut routes = routes();
+            if fresh {
+                routes.fresh.push("bot-default".into());
+            }
+            let mut state = State::default();
+            alert_auth(&config, &routes, &mut state, |_, _, _, _| {
+                Ok("conv-alert".into())
+            });
+            let bot = FakeBot::new([task("conv-alert")]);
+            bot.pass(&config, &mut state);
+            assert!(bot.archived().is_empty());
+            assert_eq!(conversations(&state), ["conv-alert"]);
+        }
+    }
+
+    fn conversations(state: &State) -> Vec<&str> {
+        let ids = state.conversations.iter();
+        ids.map(|c| c.conversation_id.as_str()).collect()
     }
 
     #[test]
