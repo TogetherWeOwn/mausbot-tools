@@ -107,7 +107,7 @@ printf '{"taskId":"task-1","tasks":[]}\\n'
 // `pr view` only fills in the wake text. The check read is the graphql call.
 const gh = `#!/bin/sh
 [ "$1" = api ] || exit 1
-echo read >> "$HOME/reads"
+printf '%s\\n' "$4" >> "$HOME/reads"
 [ -e "$HOME/hang" ] && exec /bin/sleep 30
 exec /bin/cat "$HOME/checks"
 `;

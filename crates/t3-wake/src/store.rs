@@ -50,6 +50,23 @@ pub enum Phase {
     Unresolved(String),
 }
 
+/// A finished run whose thread only waits on pull request watches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Watch {
+    pub run_id: String,
+    pub checked_ms: i64,
+    pub checks: WatchedChecks,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WatchedChecks {
+    /// Some are pending, or their state is unknown.
+    Unfinished,
+    DoneSince(i64),
+    /// The run was decided. Nothing about it is read again.
+    Decided,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeldWake {
     pub wake: Wake,
@@ -115,6 +132,9 @@ pub struct State {
     pub conversations: Vec<Conversation>,
     #[serde(default)]
     pub held: Vec<HeldWake>,
+    /// By thread ID.
+    #[serde(default)]
+    pub watches: BTreeMap<String, Watch>,
     #[serde(default)]
     pub outbox: Vec<Queued>,
     #[serde(default)]

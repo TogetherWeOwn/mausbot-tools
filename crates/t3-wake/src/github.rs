@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::cli;
 use crate::clock::parse_iso_ms;
 use crate::decide::{Checks, PrState, PullRequest};
+use crate::mcp::WatchedPrs;
 
 const BUDGET: Duration = Duration::from_secs(8);
 /// Unit tests never reach GitHub.
@@ -50,6 +51,67 @@ pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
     } else {
         Err(failed.join("; "))
     }
+}
+
+/// Whether any check on these pull requests is unfinished. One small query covers them all, and
+/// any answer it cannot read in full is an error.
+pub fn checks_pending(prs: &WatchedPrs, limit: Duration) -> Result<bool, String> {
+    let mut query = "query=query{".to_owned();
+    for (index, (repository, number)) in prs.iter().enumerate() {
+        let (owner, name) = repository
+            .split_once('/')
+            .filter(|_| valid_repository(repository))
+            .ok_or_else(|| format!("bad repository {repository:?}"))?;
+        query.push_str(&format!(
+            "p{index}:repository(owner:\"{owner}\",name:\"{name}\"){{pullRequest(number:{number}){{\
+             commits(last:1){{nodes{{commit{{statusCheckRollup{{contexts{{\
+             checkRunCountsByState{{state count}} statusContextCountsByState{{state count}}\
+             }}}}}}}}}}}}}}"
+        ));
+    }
+    query.push('}');
+    let reply = cli::run(GH, &["api", "graphql", "-f", &query], limit)?;
+    let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("gh: {e}"))?;
+    parse_pending(&reply, prs.len()).ok_or_else(|| "gh: unreadable check counts".to_owned())
+}
+
+fn parse_pending(reply: &Value, count: usize) -> Option<bool> {
+    let mut pending = false;
+    for index in 0..count {
+        let commit = reply
+            .pointer(&format!(
+                "/data/p{index}/pullRequest/commits/nodes/0/commit"
+            ))?
+            .as_object()?;
+        let rollup = commit.get("statusCheckRollup")?;
+        if rollup.is_null() {
+            continue;
+        }
+        for key in ["checkRunCountsByState", "statusContextCountsByState"] {
+            for entry in rollup["contexts"][key].as_array()? {
+                pending |= entry["count"].as_u64()? > 0 && !finished(entry["state"].as_str()?);
+            }
+        }
+    }
+    Some(pending)
+}
+
+/// GitHub's final check states. A state added later counts as unfinished.
+fn finished(state: &str) -> bool {
+    matches!(
+        state,
+        "SUCCESS"
+            | "FAILURE"
+            | "ERROR"
+            | "NEUTRAL"
+            | "SKIPPED"
+            | "CANCELLED"
+            | "TIMED_OUT"
+            | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE"
+            | "STALE"
+            | "COMPLETED"
+    )
 }
 
 fn valid_repository(repository: &str) -> bool {
@@ -154,6 +216,39 @@ mod tests {
             parse_view(&json!({"state": "MERGED", "statusCheckRollup": [done]})).0,
             PrState::Merged
         );
+    }
+
+    #[test]
+    fn checks_are_pending_while_any_pull_request_has_an_unfinished_one() {
+        let pr = |rollup: Value| json!({"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}}});
+        let counts = |run: &str, status: &str| {
+            pr(json!({"contexts": {
+                "checkRunCountsByState": [{"state": "SUCCESS", "count": 3}, {"state": "IN_PROGRESS", "count": 0}, {"state": run, "count": 1}],
+                "statusContextCountsByState": [{"state": status, "count": 1}],
+            }}))
+        };
+        let of = |prs: &[Value]| {
+            let data: serde_json::Map<String, Value> = prs
+                .iter()
+                .enumerate()
+                .map(|(i, pr)| (format!("p{i}"), pr.clone()))
+                .collect();
+            parse_pending(&json!({"data": data}), prs.len())
+        };
+        let done = counts("FAILURE", "ERROR");
+        assert_eq!(of(&[done.clone(), pr(Value::Null)]), Some(false));
+        for (run, status) in [
+            ("IN_PROGRESS", "SUCCESS"),
+            ("QUEUED", "SUCCESS"),
+            ("WAITING", "SUCCESS"),
+            ("ADDED_LATER", "SUCCESS"),
+            ("SUCCESS", "PENDING"),
+            ("SUCCESS", "EXPECTED"),
+        ] {
+            assert_eq!(of(&[done.clone(), counts(run, status)]), Some(true));
+        }
+        assert_eq!(of(&[done, json!({"pullRequest": null})]), None);
+        assert_eq!(of(&[pr(json!({}))]), None);
     }
 
     #[test]

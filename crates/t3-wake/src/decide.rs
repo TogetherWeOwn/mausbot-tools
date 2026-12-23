@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
+    /// Completed earlier, and the pull requests it still watches have had no pending checks for a while.
+    ChecksDone,
     Failed,
     Interrupted,
     Cancelled,
@@ -53,6 +55,9 @@ pub struct Snapshot {
     pub pending_background_tasks: u32,
     pub blocked_on_thread_wait: bool,
     pub watching_pull_request: bool,
+    /// At least one pull request watch is pending, and nothing else is.
+    pub only_watches: bool,
+    pub run_completed: bool,
     pub driver: Option<Driver>,
     pub facts: Facts,
 }
@@ -111,11 +116,13 @@ impl Snapshot {
     /// Stopped, and nothing inside T3 will wake the thread again. Settled, archived and snoozed are
     /// inbox marks, not work: T3 settles a finished thread itself, so they never count against this.
     pub fn parked(&self) -> bool {
+        self.idle() && self.pending_background_tasks == 0 && !self.watching_pull_request
+    }
+
+    fn idle(&self) -> bool {
         self.active_run_id.is_none()
             && self.pending_request_count == 0
-            && self.pending_background_tasks == 0
             && !self.blocked_on_thread_wait
-            && !self.watching_pull_request
     }
 }
 
@@ -493,7 +500,14 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 // A failure is a stop nothing in T3 repairs, so it wakes parked or not.
                 Outcome::Failed => (WakeKind::Failed, "failed"),
                 Outcome::Completed if snapshot.parked() => (WakeKind::Parked, "completed"),
-                Outcome::Completed => return Decision::Skip(Skip::NotParked),
+                Outcome::ChecksDone
+                    if snapshot.idle() && snapshot.only_watches && snapshot.run_completed =>
+                {
+                    (WakeKind::Parked, "completed")
+                }
+                Outcome::Completed | Outcome::ChecksDone => {
+                    return Decision::Skip(Skip::NotParked);
+                }
             };
             if wake_kind == WakeKind::Parked && merged_no_question(&snapshot.facts) {
                 return Decision::Skip(Skip::MergedNoQuestion);
