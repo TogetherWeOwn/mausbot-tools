@@ -1097,7 +1097,7 @@ fn deliver(
             thread_id: thread_id.to_owned(),
             conversation_id: conversation.clone(),
             used_ms: now_ms(),
-            fresh,
+            single_use: fresh,
         });
     }
     Ok((conversation, target.to))
@@ -1376,9 +1376,7 @@ const ARCHIVE_BATCH: usize = 10;
 const ARCHIVE_READS: Duration = Duration::from_secs(5);
 const ARCHIVE_PASS: Duration = Duration::from_secs(7);
 
-/// Archives the conversations t3-wake opened for T3 threads that are finished. One it cannot
-/// confirm or reach in time stays recorded for the next pass. Hash order differs between passes,
-/// so a pass cut short does not leave out the same threads every time.
+// Hash order differs between passes, so one cut short does not skip the same threads every time.
 fn archive_finished(
     config: &Config,
     mcp: &Mcp,
@@ -1453,7 +1451,6 @@ fn archive_finished(
                 }
                 Err(why) => log!("archive bot={bot} failed: {why}"),
             }
-            // Checked after a batch, so a slow read of the bot still gets one through.
             if started.elapsed() >= ARCHIVE_PASS {
                 break;
             }
@@ -1498,7 +1495,7 @@ mod tests {
             thread_id: "t-1".into(),
             conversation_id: "conv-saved".into(),
             used_ms: now_ms(),
-            fresh: false,
+            single_use: false,
         });
         let normal = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), false);
         assert_eq!(normal.conversation.as_deref(), Some("conv-driver"));
@@ -2397,7 +2394,6 @@ mod tests {
         fs::remove_dir_all(config.config_dir).unwrap();
     }
 
-    /// One OpenMausBot bot with these conversations, answering like the real program.
     struct FakeBot {
         tasks: std::cell::RefCell<Vec<Value>>,
         batches: std::cell::RefCell<Vec<usize>>,
@@ -2455,7 +2451,6 @@ mod tests {
         }
     }
 
-    /// Conversations `bot-lead` got for these threads, each named after its thread, half an hour ago.
     fn opened(threads: &[&str]) -> State {
         let mut state = State::default();
         for thread in threads {
@@ -2464,7 +2459,7 @@ mod tests {
                 thread_id: (*thread).to_owned(),
                 conversation_id: format!("conv-{thread}"),
                 used_ms: now_ms() - FOLLOWUP_MS,
-                fresh: true,
+                single_use: true,
             });
         }
         state

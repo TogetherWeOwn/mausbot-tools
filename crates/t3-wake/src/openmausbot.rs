@@ -96,7 +96,6 @@ impl Conversation {
     }
 }
 
-/// Every conversation the bot still has, by id. A deleted bot has none.
 pub fn standings(
     bot: &str,
     run: impl Fn(&[&str]) -> Result<String, String>,

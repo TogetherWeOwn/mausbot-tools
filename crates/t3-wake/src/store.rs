@@ -10,7 +10,7 @@ use crate::decide::{Cap, Routes, Wake, WakeKind, cap};
 
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
-/// Stands in for a T3 thread id on the auth alerts, which report on no thread.
+const REUSE_MS: i64 = KEEP_MS;
 pub const ALERT_THREAD: &str = "t3-wake";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,16 +84,14 @@ impl Queued {
     }
 }
 
-/// A conversation t3-wake opened and has not archived yet. A driver's conversation is never one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conversation {
     pub bot: String,
     pub thread_id: String,
     pub conversation_id: String,
     pub used_ms: i64,
-    /// Opened for a single wake, so no later wake may reuse it.
     #[serde(default)]
-    pub fresh: bool,
+    pub single_use: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,7 +141,6 @@ impl State {
                     .as_ref()
                     .is_some_and(|r| !matches!(r.phase, Phase::Escalated(_)))
         });
-        // Only archiving removes the others, and an alert is never archived.
         self.conversations
             .retain(|c| c.thread_id != ALERT_THREAD || now_ms - c.used_ms < KEEP_MS);
         let keep_from = day_of(now_ms - KEEP_MS);
@@ -261,12 +258,14 @@ impl State {
             .collect()
     }
 
-    /// A long unused conversation may be gone, so a new one is opened instead.
     pub fn conversation_for(&self, bot: &str, thread_id: &str, now_ms: i64) -> Option<&str> {
         self.conversations
             .iter()
             .find(|c| {
-                !c.fresh && c.bot == bot && c.thread_id == thread_id && now_ms - c.used_ms < KEEP_MS
+                !c.single_use
+                    && c.bot == bot
+                    && c.thread_id == thread_id
+                    && now_ms - c.used_ms < REUSE_MS
             })
             .map(|c| c.conversation_id.as_str())
     }
@@ -490,7 +489,7 @@ mod tests {
             thread_id: thread.into(),
             conversation_id: id.into(),
             used_ms,
-            fresh: false,
+            single_use: false,
         }
     }
 
