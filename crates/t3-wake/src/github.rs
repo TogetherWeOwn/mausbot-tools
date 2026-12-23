@@ -4,15 +4,15 @@ use serde_json::Value;
 
 use crate::cli;
 use crate::clock::parse_iso_ms;
-use crate::decide::{Checks, PrState, PullRequest};
-use crate::mcp::WatchedPrs;
+use crate::decide::{Checks, PrState, PullRequest, WatchedPrs};
 
 const BUDGET: Duration = Duration::from_secs(8);
 /// Unit tests never reach GitHub.
 const GH: &str = if cfg!(test) { "gh-not-in-tests" } else { "gh" };
 
-pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
-    let deadline = Instant::now() + BUDGET;
+/// Reads the pull requests again, until `deadline` or for at most `BUDGET`.
+pub fn refresh(prs: &mut [PullRequest], deadline: Option<Instant>) -> Result<(), String> {
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + BUDGET);
     let mut failed = Vec::new();
     // With every PR closed, closing times tell this run's merge from an earlier one.
     let closed = |pr: &PullRequest| matches!(pr.state, PrState::Merged | PrState::Closed);
@@ -40,6 +40,7 @@ pub fn refresh(prs: &mut [PullRequest]) -> Result<(), String> {
         match view {
             Ok(view) => {
                 (pr.state, pr.checks) = parse_view(&view);
+                pr.checks_pending = rollup_of(&view).is_some_and(any_running);
                 let time = |key: &str| view.get(key).and_then(Value::as_str).and_then(parse_iso_ms);
                 (pr.opened_ms, pr.closed_ms) = (time("createdAt"), time("closedAt"));
             }
@@ -135,29 +136,36 @@ pub fn parse_view(view: &Value) -> (PrState, Option<Checks>) {
         Some("CLOSED") => PrState::Closed,
         _ => PrState::Unknown,
     };
-    let checks = view
-        .get("statusCheckRollup")
-        .and_then(Value::as_array)
-        .map(|rollup| checks_of(rollup));
-    (state, checks)
+    (state, rollup_of(view).map(checks_of))
 }
 
-/// A check run has `status` and `conclusion`; a commit status has `state`.
+fn rollup_of(view: &Value) -> Option<&[Value]> {
+    view.get("statusCheckRollup")?.as_array().map(Vec::as_slice)
+}
+
+// A check run has `status` and `conclusion`; a commit status has `state`.
+fn word(check: &Value, key: &str) -> String {
+    check
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+fn any_running(rollup: &[Value]) -> bool {
+    rollup.iter().any(|check| {
+        let state = word(check, "state");
+        if state.is_empty() {
+            word(check, "status") != "COMPLETED"
+        } else {
+            matches!(state.as_str(), "PENDING" | "EXPECTED")
+        }
+    })
+}
+
 fn checks_of(rollup: &[Value]) -> Checks {
-    let word = |check: &Value, key: &str| {
-        check
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase()
-    };
-    let mut pending = false;
     for check in rollup {
-        let (status, conclusion, state) = (
-            word(check, "status"),
-            word(check, "conclusion"),
-            word(check, "state"),
-        );
+        let (conclusion, state) = (word(check, "conclusion"), word(check, "state"));
         let failed = matches!(
             conclusion.as_str(),
             "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
@@ -165,14 +173,8 @@ fn checks_of(rollup: &[Value]) -> Checks {
         if failed {
             return Checks::Red;
         }
-        let running = if state.is_empty() {
-            status != "COMPLETED"
-        } else {
-            matches!(state.as_str(), "PENDING" | "EXPECTED")
-        };
-        pending |= running;
     }
-    match (rollup.is_empty(), pending) {
+    match (rollup.is_empty(), any_running(rollup)) {
         (true, _) => Checks::None,
         (false, true) => Checks::Pending,
         (false, false) => Checks::Green,

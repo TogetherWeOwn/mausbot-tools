@@ -13,11 +13,12 @@ Wakes the bot responsible for a T3 Code thread when the thread stops and nothing
 | Event | Woken bot |
 |---|---|
 | Run completed, and the thread is parked: no active run, no pending request, no background task, not waiting on a child, no watched PR. A settled, archived or snoozed thread counts as parked: those are inbox marks, and T3 settles a finished thread itself | the project's lead (`parked`) |
+| Run completed, only PR watches are left pending, and no watched PR has had a pending check for 3 minutes (see [Watched pull requests](#watched-pull-requests)) | the project's lead (`parked`), once per run |
 | Run failed | the project's lead (`failed`) |
 | `user_input` question | the project's lead (`question`) |
 | `approval` request | the approval bot (`approval`) |
 | A run waits on a card: a secret, link, handoff or feedback request (see [Cards](#cards)) | the project's lead (`question`) |
-| Interrupted, cancelled, subagent child, `input_resolved`, PR-watch runs on watched PRs | no one |
+| Interrupted, cancelled, subagent child, `input_resolved`, completed run whose watched PRs still have pending checks | no one |
 
 With `escalation` configured, the project ID selects the lead from `projects`. An unlisted project uses `default`. An exact match in `ignore_projects` suppresses both, including driver lines and cards. Approvals always use `approval`, even on ignored projects. They bypass the cap and stay separate from ordinary bundles. A missing route logs a skip.
 
@@ -26,6 +27,16 @@ More than 6 ordinary wakes for one thread in an hour become one notice. Later st
 A parked completion skips the wake when the thread has at least one PR, all PRs are merged or closed, at least one of them was opened and closed within the run (GitHub's `createdAt` and `closedAt` between the run's `startedAt` and `completedAt` in T3), and the complete final message has no question or blocker. Neither T3 nor GitHub says which run a PR belongs to, so a PR opened before the run, or closed before or after it, cannot vouch for the report and the bot is woken. That includes an earlier run's PR merged during this run, so such a merge costs one extra wake. A run whose times t3-wake cannot read wakes too. A `?` outside a URL, uppercase `NEEDS`, or `blocked` or `blocker` in any case keeps the wake. Missing, blank or truncated reports and failures still wake the bot. The skip log includes the PRs and the last 160 characters of the report.
 
 After a failed or `truncated` poll, t3-wake checks up to 24 hours of recent settled runs. It also recovers still-waiting questions and approvals updated since the last clean tick, even if the outage lasts longer. It keeps delivery records for those requests until the gap closes so retries and restarts skip work already sent. In `reconcile since=… queued=… complete=…`, `since` is the cutoff for settled runs.
+
+## Watched pull requests
+
+While checks run, T3's own PR watch starts the thread's next run, so the thread stays asleep. Once no check is pending, the watch has only the merge left to report, and the merge waits for the driver.
+
+Each tick t3-wake picks the waiting threads whose only pending tasks are PR watches from T3's live thread list. T3 gives no check state, so t3-wake counts each thread's pending checks on GitHub with one query, about once a minute. After 3 minutes with none, it reads the thread again and wakes the driver. The `gh pr view` read for the wake text comes last, and a watched PR it finds pending stops the wake.
+
+The 3 minutes belong to one run and one set of watched PRs. A new run, a changed set, a pending check or a check state t3-wake cannot count starts them over. So does the hourly cap: such a wake is not held, because its checks could change before it goes out. If only the last `gh pr view` fails, the wake still goes out on the count from the same tick. Failed checks count as finished, and a check waiting for a deployment approval counts as pending.
+
+These GitHub reads get 5 seconds in total per tick, the last one included. Threads left over are first in line on the next tick. The wait and the decision are kept in `state.json`, so a restart neither loses a wake nor repeats it.
 
 ## Migrating routes
 
@@ -118,7 +129,7 @@ If the thread is used again later, its next wake opens a new conversation. A mes
 
 - `~/.config/t3-wake/token`: a read-only T3 session token. Issue it with `t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 30d --label t3-wake --token-only`. The `mcp-client` subject is required: T3's MCP endpoint rejects the default one.
 - `~/.config/t3-wake/routes.json`: see `routes.example.json`. Reloaded every tick.
-- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, wakes waiting to be bundled, stops held by the hourly cap, and the conversations t3-wake opened and has not archived yet. `heartbeat` holds the time of the last tick in epoch ms.
+- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, wakes waiting to be bundled, stops held by the hourly cap, the watched pull requests being observed, and the conversations t3-wake opened and has not archived yet. `heartbeat` holds the time of the last tick in epoch ms.
 
 ## Daily line
 

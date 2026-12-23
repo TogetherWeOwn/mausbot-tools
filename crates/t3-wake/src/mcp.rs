@@ -4,7 +4,7 @@
 //! request carries the revision in a header and in `_meta`, plus an `Mcp-Method` header, and an
 //! `Mcp-Name` header for calls that name a target.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::clock::parse_iso_ms;
 use crate::decide::{
     Driver, Event, EventKind, InputKind, LAST_MESSAGE_CHARS, Outcome, PrState, PullRequest,
-    RunSpan, Snapshot,
+    RunSpan, Snapshot, WatchedPrs,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -68,9 +68,6 @@ pub struct Watching {
     pub run_id: String,
     pub pull_requests: WatchedPrs,
 }
-
-/// GitHub repository and number of each watched pull request.
-pub type WatchedPrs = BTreeSet<(String, u64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {
@@ -604,7 +601,7 @@ fn only_watched_prs(thread: &Value) -> Option<WatchedPrs> {
         let (repository, number) = id
             .strip_prefix("pull-request-watch:github.com/")?
             .rsplit_once('#')?;
-        watched.insert((repository.to_owned(), number.parse().ok()?));
+        watched.insert((repository.to_ascii_lowercase(), number.parse().ok()?));
     }
     for pr in list("pullRequests")? {
         if pr["watching"] == true {
@@ -1373,6 +1370,7 @@ pub fn parse_pull_requests(list: &Value) -> Vec<PullRequest> {
                     _ => PrState::Unknown,
                 },
                 checks: None,
+                checks_pending: false,
                 opened_ms: None,
                 closed_ms: None,
             })
@@ -1410,7 +1408,7 @@ fn header_snapshot(page: &Value) -> Snapshot {
                 prs.iter()
                     .any(|pr| pr.get("watching") == Some(&Value::Bool(true)))
             }),
-        only_watches: only_watched_prs(thread).is_some(),
+        only_watched: only_watched_prs(thread),
         run_completed: false,
         driver: None,
         facts: Default::default(),

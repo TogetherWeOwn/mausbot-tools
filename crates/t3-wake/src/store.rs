@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{day_end_ms, day_of};
-use crate::decide::{Cap, Routes, Wake, WakeKind, cap};
+use crate::decide::{Cap, Routes, Wake, WakeKind, WatchedPrs, cap};
 
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
@@ -54,6 +54,7 @@ pub enum Phase {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Watch {
     pub run_id: String,
+    pub pull_requests: WatchedPrs,
     pub checked_ms: i64,
     pub checks: WatchedChecks,
 }
