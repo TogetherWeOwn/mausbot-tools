@@ -290,6 +290,7 @@ impl State {
         };
         let shared = Conversation {
             thread_id: thread_id.to_owned(),
+            single_use: true,
             ..opened.clone()
         };
         let mut known = self.conversations.iter().filter(serves);

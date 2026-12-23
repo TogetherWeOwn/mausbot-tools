@@ -108,7 +108,7 @@ If the id is wrong or the conversation is gone, the send fails, is logged, and c
 
 Every 10 minutes t3-wake archives the conversations it opened for T3 threads that are finished: settled, archived or deleted. A conversation must be idle and unused for 30 minutes, because archiving drops a question or hand-off that waits in it. Conversations t3-wake did not open and the auth alerts are never archived.
 
-A driver line can name a conversation t3-wake opened for another thread. From its first wake on, that conversation is kept until both threads are finished.
+A driver line can name a conversation t3-wake opened for another thread. From that thread's first stop or question on, the conversation is kept until both threads are finished. An approval does not count, because t3-wake sends it without reading the driver line.
 
 Wakes wait while a pass runs, so every step gets only the time left: thread reads end after 5 seconds and the whole pass after 10. Anything left over, unreadable or failed is tried again in the next pass. The log line `archived bot=… conversations=… already_gone=…` counts what was archived and what someone had already archived or deleted.
 

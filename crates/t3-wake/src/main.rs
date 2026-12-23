@@ -2515,6 +2515,7 @@ mod tests {
                 routes.fresh.push("bot-lead".into());
             }
             let mut state = opened(&["t-settled"]);
+            state.conversations[0].single_use = fresh;
             let stop = Event {
                 thread_id: "t-driven".into(),
                 ..settled("e-1", "t-1", 3)
@@ -2526,6 +2527,11 @@ mod tests {
                 conversations(&state),
                 ["conv-t-settled"; 2],
                 "once per thread"
+            );
+            assert_eq!(
+                state.conversation_for("bot-lead", "t-driven", now_ms()),
+                None,
+                "an approval still gets a conversation of its own"
             );
             let bot = FakeBot::new([task("conv-t-settled")]);
             bot.pass(&config, &mut state);
