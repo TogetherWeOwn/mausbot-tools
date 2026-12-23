@@ -27,4 +27,3 @@ Flag a change that:
 - Puts a token, route, thread id, bot id, hostname, or personal data in code, tests, fixtures, docs, or comments.
 - Logs a secret, or logs a decision without naming the route.
 - Uses `unwrap()`, `expect()` on external input, or `unsafe`.
-- Adds a dependency without a reason the change states.
