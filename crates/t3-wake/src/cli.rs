@@ -9,6 +9,11 @@ pub fn refused(error: &str) -> bool {
     error.contains(EXITED)
 }
 
+/// `openmausbot` exits with 7 when the bot or conversation it was given does not exist.
+pub fn not_found(error: &str) -> bool {
+    error.ends_with("exit status: 7")
+}
+
 pub fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(args)

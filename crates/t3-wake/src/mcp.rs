@@ -22,6 +22,7 @@ const PROTOCOL: &str = "2026-07-28";
 pub enum McpError {
     Deferred,
     Unauthorized,
+    ThreadNotFound,
     Failed(String),
 }
 
@@ -30,6 +31,7 @@ impl std::fmt::Display for McpError {
         match self {
             McpError::Deferred => write!(f, "activity scan will resume next tick"),
             McpError::Unauthorized => write!(f, "T3 rejected the token (401)"),
+            McpError::ThreadNotFound => write!(f, "T3 has no such thread"),
             McpError::Failed(why) => write!(f, "{why}"),
         }
     }
@@ -176,6 +178,9 @@ impl Mcp {
             .and_then(Value::as_str)
             .ok_or_else(|| McpError::Failed(format!("{tool}: no text content")))?;
         if result.get("isError") == Some(&Value::Bool(true)) {
+            if serde_json::from_str::<Value>(text).is_ok_and(|e| e["code"] == "thread_not_found") {
+                return Err(McpError::ThreadNotFound);
+            }
             return Err(McpError::Failed(format!("{tool}: {}", truncate(text, 200))));
         }
         serde_json::from_str(text).map_err(|e| McpError::Failed(format!("{tool}: {e}")))
@@ -1207,7 +1212,7 @@ fn read_snapshot(
         page = match read(cursor) {
             Ok(page) => page,
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
-            Err(McpError::Failed(_) | McpError::Deferred) => break,
+            Err(_) => break,
         };
     }
     Ok(snapshot)

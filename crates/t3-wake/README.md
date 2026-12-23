@@ -100,15 +100,23 @@ List bot names or IDs in `fresh` to start a new conversation for each wake. Use 
 For other bots, a wake never goes to `current`, so it never lands in whatever conversation the bot has open.
 
 1. The conversation on the driver line, when the wake goes to the driver.
-2. Otherwise one small dedicated conversation per bot and thread, titled `T3: <thread title>`. t3-wake creates it on the first wake and reuses it for every later one. The daily auth alert uses its own, titled `T3: t3-wake alerts`, on the escalation bot when configured. A delivery failure leaves the destination in `failed_auth_alert`.
+2. Otherwise one small dedicated conversation per bot and thread, titled `T3: <thread title>`. t3-wake creates it on the first wake and reuses it for later ones, until it has gone unused for 8 days. The daily auth alert uses its own, titled `T3: t3-wake alerts`, on the escalation bot when configured. A delivery failure leaves the destination in `failed_auth_alert`.
 
 If the id is wrong or the conversation is gone, the send fails, is logged, and counts in `send_failed`. Recovery never substitutes another conversation on that bot.
+
+## Archiving
+
+Every 10 minutes t3-wake archives the conversations it opened for T3 threads that are finished: settled, archived or deleted. A conversation must have gone 30 minutes without a wake and be idle, because archiving drops a question or hand-off that waits in it. A driver's own conversation and the auth alerts are never archived.
+
+Wakes wait while a pass runs, so it stops after about 10 seconds. Anything left over, unreadable or failed is tried again in the next pass. The log line `archived bot=… conversations=… already_gone=…` counts what was archived and what someone had already archived or deleted.
+
+If the thread is used again later, its next wake opens a new conversation. A message sent to an archived conversation reopens it in OpenMausBot.
 
 ## Files (all outside the repo)
 
 - `~/.config/t3-wake/token`: a read-only T3 session token. Issue it with `t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 30d --label t3-wake --token-only`. The `mcp-client` subject is required: T3's MCP endpoint rejects the default one.
 - `~/.config/t3-wake/routes.json`: see `routes.example.json`. Reloaded every tick.
-- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, wakes waiting to be bundled, stops held by the hourly cap, and the dedicated conversations (dropped 8 days after their last use). `heartbeat` holds the time of the last tick in epoch ms.
+- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, wakes waiting to be bundled, stops held by the hourly cap, and the conversations t3-wake opened and has not archived yet. `heartbeat` holds the time of the last tick in epoch ms.
 
 ## Daily line
 
@@ -122,4 +130,4 @@ install -m 755 target/x86_64-unknown-linux-musl/release/t3-wake ~/.local/bin/
 cp crates/t3-wake/t3-wake.service ~/.config/systemd/user/ && systemctl --user enable --now t3-wake
 ```
 
-Flags: `--once` (one tick, then exit), `--dry-run` (decide and log, send nothing). Off switch: `systemctl --user disable --now t3-wake`.
+Flags: `--once` (one tick, then exit), `--dry-run` (decide and log, send and archive nothing). Off switch: `systemctl --user disable --now t3-wake`.
