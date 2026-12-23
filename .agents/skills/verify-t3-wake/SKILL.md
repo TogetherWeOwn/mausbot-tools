@@ -1,6 +1,6 @@
 ---
 name: verify-t3-wake
-description: Verify the t3-wake CLI against local fakes. Use to check stop routing, questions, approvals, dry-run side effects or duplicate sends after restart.
+description: Verify the t3-wake CLI against local fakes. Use to check stop routing, questions, approvals, dry-run side effects, duplicate sends after restart or archiving.
 ---
 
 # Verify t3-wake
@@ -40,11 +40,11 @@ Read the [feature map](features/README.md). The doctor covers the previews. Run 
 "$verify" restart 2>&1 | tee "$proof/restart.log"
 ```
 
-Expect `restart passed`. The helper starts `t3-wake --once` twice in separate terminals with the same scratch state. It replays the batch even when the second process supplies saved cursors.
+Expect `restart passed`. The helper starts `t3-wake --once` three times in separate terminals with the same scratch state. It replays the batch even when a later process supplies saved cursors. Before the third start it settles the threads and dates their conversations half an hour back.
 
 ## Evidence
 
-Report the command, placeholder routes, relevant CLI lines, exit status and proof directory. Keep both transcripts. Each includes the input batch, MCP requests, terminal output, sender calls and state directory listing. Compare the saved state with the calls on both ticks.
+Report the command, placeholder routes, relevant CLI lines, exit status and proof directory. Keep both transcripts. Each includes the input batch, MCP requests, terminal output, sender calls and state directory listing. Compare the saved state with the calls on every tick.
 
 The preview still reads MCP. Require `sender calls [] state files []` there and actual stub calls on delivery. Treat a missing entry point or leaked placeholder token as a failure. Never substitute a live host or bot.
 

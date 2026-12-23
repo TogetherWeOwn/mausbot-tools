@@ -24,13 +24,18 @@ const streams = {
   })),
   "thread.input_resolved": [{ threadId: "ask", requestId: "q1" }],
 };
+const archiving = ["bot-approval", "bot-lead"].flatMap((bot) => [
+  `bots get ${bot} --json`,
+  `threads archive ${bot} task-${bot}`,
+]);
 const occurredAt = new Date(Date.now() - 90_000).toISOString();
+let settled = false;
 
 function readTool(name, { threadId, afterPosition, beforePosition, view }) {
   if (name === "t3_thread_list") return { threads: [] };
   if (name === "list_thread_pull_requests") return { pullRequests: [] };
   assert.equal(name, "t3_thread_read");
-  const thread = { threadId, title: "Sample", runCount: 2 };
+  const thread = { threadId, title: "Sample", runCount: 2, settled };
   if (view === "activity") {
     if (beforePosition === undefined) {
       const recent = { position: 1, type: "tool_call", status: "completed", itemId: "turn-item:tool" };
@@ -75,6 +80,10 @@ async function respond(req, res, polls) {
 
 const sender = `#!/bin/sh
 printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"
+if [ "$1" = bots ]; then
+  printf '{"tasks":[{"threadId":"task-%s","activity":"idle","busy":false,"waitingForTeammates":false}]}\\n' "$3"
+  exit
+fi
 task=$4
 if [ "$task" = new ]; then task=task-$2; fi
 printf '{"taskId":"%s"}\\n' "$task"
@@ -135,8 +144,14 @@ async function verify(mode) {
     };
     console.log(JSON.stringify({ env, routes, streams, occurredAt }));
     let cursors = {};
-    for (let tick = 1; tick <= (dry ? 1 : 2); tick++) {
+    for (let tick = 1; tick <= (dry ? 1 : 3); tick++) {
       console.log("tick", tick);
+      if (tick === 3) {
+        settled = true;
+        const saved = JSON.parse(fs.readFileSync(`${state}/state.json`, "utf8"));
+        for (const conversation of saved.conversations) conversation.used_ms -= 30 * 60_000;
+        fs.writeFileSync(`${state}/state.json`, JSON.stringify(saved));
+      }
       const log = await runOnce(env, dry ? "--dry-run --once" : "--once");
       assert.ifError(requestError);
       for (const name of Object.keys(streams)) assert.equal(polls[name], cursors[name] ?? null);
@@ -164,7 +179,10 @@ async function verify(mode) {
           "send bot-approval --task new",
           "send bot-driver --task conv-1",
           "send bot-lead --task new",
-        ]);
+          ...(tick === 3 ? archiving : []),
+        ].sort());
+        assert.deepEqual(saved.conversations.map((c) => c.conversation_id).sort(),
+          tick === 3 ? [] : ["task-bot-approval", "task-bot-lead"]);
         assert.deepEqual(saved.wakes.map((w) => [w.kind, w.bot, w.run_ordinal ?? w.request_id]).sort(), [
           ["approval", "bot-approval", "a1"],
           ["parked", "bot-lead", 2],
