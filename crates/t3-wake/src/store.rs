@@ -274,10 +274,27 @@ impl State {
         match self
             .conversations
             .iter_mut()
-            .find(|c| c.conversation_id == used.conversation_id)
+            .find(|c| c.conversation_id == used.conversation_id && c.thread_id == used.thread_id)
         {
             Some(known) => known.used_ms = used.used_ms,
             None => self.conversations.push(used),
+        }
+    }
+
+    /// A bot may start a thread from a conversation t3-wake opened for another one. The
+    /// conversation then serves both, and is finished once both are.
+    pub fn share_conversation(&mut self, id: &str, thread_id: &str) {
+        let serves = |c: &&Conversation| c.conversation_id == id;
+        let Some(opened) = self.conversations.iter().find(serves) else {
+            return;
+        };
+        let shared = Conversation {
+            thread_id: thread_id.to_owned(),
+            ..opened.clone()
+        };
+        let mut known = self.conversations.iter().filter(serves);
+        if !known.any(|c| c.thread_id == thread_id) {
+            self.conversations.push(shared);
         }
     }
 

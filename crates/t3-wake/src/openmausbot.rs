@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::cli;
+use crate::store::FOLLOWUP_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task<'a> {
@@ -59,7 +60,7 @@ pub fn send(bot: &str, task: Task, send_id: &str, text: &str) -> Result<String, 
 
 pub enum Standing {
     Idle,
-    /// Archiving now would drop a turn, a question or a hand-off.
+    /// Used in the last 30 minutes, or archiving now would drop a turn, a question or a hand-off.
     InUse,
     Archived,
 }
@@ -77,17 +78,19 @@ struct Conversation {
     activity: Option<String>,
     busy: Option<bool>,
     waiting_for_teammates: Option<bool>,
+    updated_at: Option<i64>,
     archived_at: Option<serde::de::IgnoredAny>,
 }
 
 impl Conversation {
-    fn standing(&self) -> Standing {
+    fn standing(&self, now_ms: i64) -> Standing {
         if self.archived_at.is_some() {
             return Standing::Archived;
         }
         let idle = self.activity.as_deref() == Some("idle")
             && self.busy == Some(false)
-            && self.waiting_for_teammates == Some(false);
+            && self.waiting_for_teammates == Some(false)
+            && self.updated_at.is_some_and(|at| now_ms - at >= FOLLOWUP_MS);
         if idle {
             Standing::Idle
         } else {
@@ -98,6 +101,7 @@ impl Conversation {
 
 pub fn standings(
     bot: &str,
+    now_ms: i64,
     run: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<HashMap<String, Standing>, String> {
     let reply = match run(&["bots", "get", bot, "--json"]) {
@@ -110,7 +114,7 @@ pub fn standings(
         .tasks
         .into_iter()
         .map(|task| {
-            let standing = task.standing();
+            let standing = task.standing(now_ms);
             (task.thread_id, standing)
         })
         .collect())

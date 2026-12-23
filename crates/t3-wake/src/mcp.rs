@@ -5,7 +5,7 @@
 //! `Mcp-Name` header for calls that name a target.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ pub struct Mcp {
     agent: ureq::Agent,
     url: String,
     token: String,
+    deadline: Option<Instant>,
 }
 
 pub struct Poll {
@@ -112,7 +113,22 @@ impl Mcp {
             .timeout_global(Some(Duration::from_secs(25)))
             .build()
             .into();
-        Self { agent, url, token }
+        Self {
+            agent,
+            url,
+            token,
+            deadline: None,
+        }
+    }
+
+    /// The same connection, for calls that must all have ended by `deadline`.
+    pub fn until(&self, deadline: Instant) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            url: self.url.clone(),
+            token: self.token.clone(),
+            deadline: Some(deadline),
+        }
     }
 
     fn rpc(&self, method: &str, name: Option<&str>, mut params: Value) -> Result<Value, McpError> {
@@ -131,6 +147,10 @@ impl Mcp {
             .header("Mcp-Method", method);
         if let Some(name) = name {
             request = request.header("Mcp-Name", name);
+        }
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            request = request.config().timeout_global(Some(left)).build();
         }
         let mut response = request
             .send(body.to_string())

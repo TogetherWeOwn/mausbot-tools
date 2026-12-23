@@ -81,7 +81,7 @@ async function respond(req, res, polls) {
 const sender = `#!/bin/sh
 printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"
 if [ "$1" = bots ]; then
-  printf '{"tasks":[{"threadId":"task-%s","activity":"idle","busy":false,"waitingForTeammates":false}]}\\n' "$3"
+  printf '{"tasks":[{"threadId":"task-%s","activity":"idle","busy":false,"waitingForTeammates":false,"updatedAt":0}]}\\n' "$3"
   exit
 fi
 task=$4
@@ -146,12 +146,7 @@ async function verify(mode) {
     let cursors = {};
     for (let tick = 1; tick <= (dry ? 1 : 3); tick++) {
       console.log("tick", tick);
-      if (tick === 3) {
-        settled = true;
-        const saved = JSON.parse(fs.readFileSync(`${state}/state.json`, "utf8"));
-        for (const conversation of saved.conversations) conversation.used_ms -= 30 * 60_000;
-        fs.writeFileSync(`${state}/state.json`, JSON.stringify(saved));
-      }
+      settled = tick === 3;
       const log = await runOnce(env, dry ? "--dry-run --once" : "--once");
       assert.ifError(requestError);
       for (const name of Object.keys(streams)) assert.equal(polls[name], cursors[name] ?? null);
