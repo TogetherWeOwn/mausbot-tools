@@ -16,11 +16,11 @@ use decide::{
     Cap, Decision, Event, EventKind, Facts, InputKind, Outcome, Routes, Skip, Snapshot, Via, Wake,
     WakeKind, bundle_send_id, bundle_text, cap, cap_notice, decide, held_still_stands,
 };
-use mcp::{ListedThread, Mcp, McpError};
+use mcp::{ListedThread, LiveThread, Mcp, McpError};
 use openmausbot::{Directory, Standing, Task};
 use store::{
-    ALERT_THREAD, Conversation, FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord,
-    days_to_log, summarize,
+    ALERT_THREAD, Conversation, FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord, Watch,
+    WatchedChecks, days_to_log, summarize,
 };
 
 const STREAMS: [&str; 3] = [
@@ -170,14 +170,18 @@ fn run() -> Result<(), String> {
                 state.synced_ms = Some(tick_ms);
             }
         }
-        let listed = match scan_cards(&mcp, &routes, &mut state, &mut attempts) {
+        let listed = match mcp.live_threads().and_then(|(threads, complete)| {
+            scan_cards(&mcp, &routes, &mut state, &mut attempts, &threads)?;
+            wake_watching(&mcp, &routes, &mut state, &threads, complete)?;
+            Ok(complete)
+        }) {
             Ok(complete) => complete,
             Err(McpError::Unauthorized) => {
                 alert_auth(&config, &routes, &mut state, send);
                 false
             }
             Err(why) => {
-                log!("card scan failed: {why}");
+                log!("live thread scan failed: {why}");
                 false
             }
         };
@@ -232,10 +236,10 @@ fn scan_cards(
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
-) -> Result<bool, McpError> {
-    let (threads, listed) = mcp.live_threads()?;
+    threads: &[LiveThread],
+) -> Result<(), McpError> {
     for thread in threads {
-        if !state.activity.cards_due(&thread) {
+        if !state.activity.cards_due(thread) {
             continue;
         }
         let (cards, covered) = match mcp.waiting_cards(&thread.thread_id, &mut state.activity) {
@@ -267,10 +271,106 @@ fn scan_cards(
             done &= handle(mcp, routes, state, attempts, &event)?;
         }
         if done {
-            state.activity.cards_done(&thread, covered);
+            state.activity.cards_done(thread, covered);
         }
     }
-    Ok(listed)
+    Ok(())
+}
+
+const CHECKS_EVERY_MS: i64 = 60_000;
+const CHECKS_DONE_MS: i64 = 3 * 60_000;
+/// Reads hold up every other event. GitHub reads for watched checks, the one just before a wake
+/// included, must all end this long after the tick's first.
+const CHECKS_BUDGET: Duration = Duration::from_secs(5);
+
+// While checks run, a pull request watch starts the next run itself. Once none are pending it only
+// has the merge left to report, and the merge waits for the driver.
+fn wake_watching(
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    threads: &[LiveThread],
+    complete: bool,
+) -> Result<(), McpError> {
+    let watching: HashMap<&str, _> = threads
+        .iter()
+        .filter(|thread| !routes.ignore_projects.contains(&thread.project_id))
+        .filter_map(|thread| Some((thread.thread_id.as_str(), (thread, thread.watch.as_ref()?))))
+        .collect();
+    if complete {
+        state
+            .watches
+            .retain(|id, _| watching.contains_key(id.as_str()));
+    }
+    let mut due = Vec::new();
+    for (id, (thread, watch)) in watching {
+        let new = || Watch {
+            run_id: watch.run_id.clone(),
+            pull_requests: watch.pull_requests.clone(),
+            checked_ms: 0,
+            checks: WatchedChecks::Unfinished,
+        };
+        let known = state.watches.entry(id.to_owned()).or_insert_with(new);
+        if known.run_id != watch.run_id || known.pull_requests != watch.pull_requests {
+            *known = new();
+        }
+        if known.checks != WatchedChecks::Decided && now_ms() - known.checked_ms >= CHECKS_EVERY_MS
+        {
+            due.push((known.checked_ms, thread, watch));
+        }
+    }
+    due.sort_by_key(|(checked_ms, ..)| *checked_ms);
+    let deadline = Instant::now() + CHECKS_BUDGET;
+    for (checked_ms, thread, watch) in due {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let pending = github::checks_pending(&watch.pull_requests, left).unwrap_or_else(|why| {
+            log!("checks thread={} unavailable: {why}", thread.thread_id);
+            true
+        });
+        let now = now_ms();
+        let Some(known) = state.watches.get_mut(&thread.thread_id) else {
+            continue;
+        };
+        known.checked_ms = now;
+        let since = match known.checks {
+            _ if pending => {
+                known.checks = WatchedChecks::Unfinished;
+                continue;
+            }
+            // After a longer break, nobody saw what the checks did meanwhile.
+            WatchedChecks::DoneSince(since) if now - checked_ms < CHECKS_DONE_MS => since,
+            _ => now,
+        };
+        known.checks = WatchedChecks::DoneSince(since);
+        if now - since < CHECKS_DONE_MS {
+            continue;
+        }
+        let event = Event {
+            id: format!("checks:{}", watch.run_id),
+            kind: EventKind::RunSettled {
+                run_id: watch.run_id.clone(),
+                outcome: Outcome::ChecksDone(watch.pull_requests.clone()),
+            },
+            thread_id: thread.thread_id.clone(),
+            project_id: thread.project_id.clone(),
+            occurred_at_ms: since,
+            is_subagent_child: false,
+        };
+        // No shared attempt count: a run that cannot be decided yet is observed again, never given up.
+        let mut attempts = HashMap::new();
+        let decided = handle_by(mcp, routes, state, &mut attempts, &event, Some(deadline))?;
+        if let Some(known) = state.watches.get_mut(&thread.thread_id) {
+            known.checks = if decided {
+                WatchedChecks::Decided
+            } else {
+                WatchedChecks::Unfinished
+            };
+        }
+    }
+    Ok(())
 }
 
 fn reconcile_gap(
@@ -482,6 +582,18 @@ fn handle(
     attempts: &mut HashMap<String, u32>,
     event: &Event,
 ) -> Result<bool, McpError> {
+    handle_by(mcp, routes, state, attempts, event, None)
+}
+
+/// `handle`, with GitHub reads that end by `github_deadline`.
+fn handle_by(
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    attempts: &mut HashMap<String, u32>,
+    event: &Event,
+    github_deadline: Option<Instant>,
+) -> Result<bool, McpError> {
     if decide::still_settling(event, now_ms()) {
         log!(
             "hold thread={} {}: a poll must pass before a completed run is decided",
@@ -557,7 +669,8 @@ fn handle(
         // delivered before a deferred sibling. Driver lookup preserves IDs.
         let replay = wake.request_id.is_some()
             && (state.already_sent(&wake.send_id) || state.covered_by_notice(wake));
-        if !replay && !add_facts(mcp, &mut state.activity, event, &mut snapshot.facts) {
+        let facts = &mut snapshot.facts;
+        if !replay && !add_facts(mcp, &mut state.activity, event, facts, github_deadline) {
             log!("facts thread={} request deferred", event.thread_id);
             return Ok(false);
         }
@@ -568,7 +681,7 @@ fn handle(
         log!("{}", skip_audit(&event.thread_id, &snapshot.facts));
     }
     let Decision::Wake(wake) = decision else {
-        return Ok(true);
+        return Ok(decision != Decision::Skip(Skip::ChecksChanged));
     };
     if wake.via == Some(Via::UnknownDriver) {
         let driver = snapshot.driver.as_ref();
@@ -596,6 +709,14 @@ fn handle(
             let text = cap_notice(&wake.thread_id, &wake.text);
             (Wake { text, ..wake }, true)
         }
+        // A held wake goes out later without a new look at the checks, so observe them again instead.
+        Cap::Hold if is_checks_done(event) => {
+            log!(
+                "cap thread={} watched checks are observed again",
+                wake.thread_id
+            );
+            return Ok(false);
+        }
         Cap::Hold => {
             log!(
                 "cap thread={} held {} until the hour window has room",
@@ -618,7 +739,13 @@ fn handle(
 }
 
 // Only a budget deferral holds the poll cursor. Unavailable facts are optional.
-fn add_facts(mcp: &Mcp, scans: &mut mcp::Activity, event: &Event, facts: &mut Facts) -> bool {
+fn add_facts(
+    mcp: &Mcp,
+    scans: &mut mcp::Activity,
+    event: &Event,
+    facts: &mut Facts,
+    github_deadline: Option<Instant>,
+) -> bool {
     let thread = &event.thread_id;
     let missing = |what: &str, why: &dyn std::fmt::Display| {
         log!("facts thread={thread} {what} unavailable: {why}");
@@ -633,8 +760,12 @@ fn add_facts(mcp: &Mcp, scans: &mut mcp::Activity, event: &Event, facts: &mut Fa
             }
             match mcp.pull_requests(thread) {
                 Ok(mut prs) => {
+                    // Only the first few are read again, and a watched one can still stop the wake.
+                    if let Outcome::ChecksDone(watched) = outcome {
+                        prs.sort_by_key(|pr| !pr.is_in(watched));
+                    }
                     let limit = prs.len().min(decide::MAX_PULL_REQUESTS);
-                    if let Err(why) = github::refresh(&mut prs[..limit]) {
+                    if let Err(why) = github::refresh(&mut prs[..limit], github_deadline) {
                         missing("checks", &why);
                     }
                     facts.pull_requests = prs;
@@ -903,7 +1034,20 @@ fn flush_held(config: &Config, mcp: &Mcp, routes: &Routes, state: &mut State) {
 }
 
 fn wants_snapshot(outcome: &Outcome) -> bool {
-    matches!(outcome, Outcome::Completed | Outcome::Failed)
+    matches!(
+        outcome,
+        Outcome::Completed | Outcome::ChecksDone(_) | Outcome::Failed
+    )
+}
+
+fn is_checks_done(event: &Event) -> bool {
+    matches!(
+        event.kind,
+        EventKind::RunSettled {
+            outcome: Outcome::ChecksDone(_),
+            ..
+        }
+    )
 }
 
 fn give_up_or_retry(

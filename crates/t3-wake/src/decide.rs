@@ -1,8 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// GitHub repository, in lower case, and number of each watched pull request.
+pub type WatchedPrs = BTreeSet<(String, u64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
+    /// Completed earlier, and these pull requests, all it watches, have had no pending checks for a while.
+    ChecksDone(WatchedPrs),
     Failed,
     Interrupted,
     Cancelled,
@@ -53,6 +58,9 @@ pub struct Snapshot {
     pub pending_background_tasks: u32,
     pub blocked_on_thread_wait: bool,
     pub watching_pull_request: bool,
+    /// The watched pull requests, when their watches are all that is pending.
+    pub only_watched: Option<WatchedPrs>,
+    pub run_completed: bool,
     pub driver: Option<Driver>,
     pub facts: Facts,
 }
@@ -86,6 +94,8 @@ pub struct PullRequest {
     pub number: u64,
     pub state: PrState,
     pub checks: Option<Checks>,
+    /// Some check is unfinished. `checks` is `Red` then too if another one failed.
+    pub checks_pending: bool,
     pub opened_ms: Option<i64>,
     pub closed_ms: Option<i64>,
 }
@@ -111,11 +121,29 @@ impl Snapshot {
     /// Stopped, and nothing inside T3 will wake the thread again. Settled, archived and snoozed are
     /// inbox marks, not work: T3 settles a finished thread itself, so they never count against this.
     pub fn parked(&self) -> bool {
+        self.idle() && self.pending_background_tasks == 0 && !self.watching_pull_request
+    }
+
+    fn idle(&self) -> bool {
         self.active_run_id.is_none()
             && self.pending_request_count == 0
-            && self.pending_background_tasks == 0
             && !self.blocked_on_thread_wait
-            && !self.watching_pull_request
+    }
+
+    fn only_waits_on(&self, watched: &WatchedPrs) -> bool {
+        self.idle()
+            && self.only_watched.as_ref() == Some(watched)
+            && !self
+                .facts
+                .pull_requests
+                .iter()
+                .any(|pr| pr.checks_pending && pr.is_in(watched))
+    }
+}
+
+impl PullRequest {
+    pub fn is_in(&self, watched: &WatchedPrs) -> bool {
+        watched.contains(&(self.repository.to_ascii_lowercase(), self.number))
     }
 }
 
@@ -331,6 +359,8 @@ pub enum Skip {
     InputResolved,
     StoppedOnPurpose,
     NotParked,
+    /// Its watches or their checks are no longer what was observed, so observation starts over.
+    ChecksChanged,
     Superseded,
     NoRoute(WakeKind),
     Unrecognised,
@@ -494,6 +524,14 @@ pub fn decide(event: &Event, snapshot: &Snapshot, routes: &Routes) -> Decision {
                 Outcome::Failed => (WakeKind::Failed, "failed"),
                 Outcome::Completed if snapshot.parked() => (WakeKind::Parked, "completed"),
                 Outcome::Completed => return Decision::Skip(Skip::NotParked),
+                // The live list also shows threads whose last run was interrupted.
+                Outcome::ChecksDone(_) if !snapshot.run_completed => {
+                    return Decision::Skip(Skip::StoppedOnPurpose);
+                }
+                Outcome::ChecksDone(watched) if snapshot.only_waits_on(watched) => {
+                    (WakeKind::Parked, "completed")
+                }
+                Outcome::ChecksDone(_) => return Decision::Skip(Skip::ChecksChanged),
             };
             if wake_kind == WakeKind::Parked && merged_no_question(&snapshot.facts) {
                 return Decision::Skip(Skip::MergedNoQuestion);
@@ -1168,6 +1206,7 @@ mod tests {
                 number: 100 + i as u64,
                 state: *state,
                 checks: None,
+                checks_pending: false,
                 opened_ms: Some(1_500),
                 closed_ms: matches!(state, PrState::Merged | PrState::Closed).then_some(2_000),
             })
@@ -1504,6 +1543,7 @@ mod tests {
                     number: 5,
                     state: PrState::Open,
                     checks: Some(Checks::Red),
+                    checks_pending: false,
                     opened_ms: None,
                     closed_ms: None,
                 },
@@ -1512,6 +1552,7 @@ mod tests {
                     number: 4,
                     state: PrState::Merged,
                     checks: None,
+                    checks_pending: false,
                     opened_ms: None,
                     closed_ms: None,
                 },

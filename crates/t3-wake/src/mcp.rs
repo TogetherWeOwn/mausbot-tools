@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::clock::parse_iso_ms;
 use crate::decide::{
     Driver, Event, EventKind, InputKind, LAST_MESSAGE_CHARS, Outcome, PrState, PullRequest,
-    RunSpan, Snapshot,
+    RunSpan, Snapshot, WatchedPrs,
 };
 
 const PROTOCOL: &str = "2026-07-28";
@@ -59,6 +59,14 @@ pub struct LiveThread {
     pub project_id: String,
     pub item_count: u64,
     pub updated_ms: Option<i64>,
+    pub watch: Option<Watching>,
+}
+
+/// A thread with no run going and nothing pending but pull request watches.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Watching {
+    pub run_id: String,
+    pub pull_requests: WatchedPrs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,9 +571,50 @@ fn parse_live_threads(page: &Value) -> Vec<LiveThread> {
                     .to_owned(),
                 item_count: thread.get("itemCount")?.as_u64()?,
                 updated_ms: thread["updatedAt"].as_str().and_then(parse_iso_ms),
+                watch: parse_watching(thread),
             })
         })
         .collect()
+}
+
+fn parse_watching(thread: &Value) -> Option<Watching> {
+    let waits_elsewhere =
+        thread["blockedOnThreadWait"] == true || thread["waitingForInput"] == true;
+    if thread["status"] != "waiting" || waits_elsewhere {
+        return None;
+    }
+    Some(Watching {
+        run_id: thread["latestRunId"].as_str()?.to_owned(),
+        pull_requests: only_watched_prs(thread)?,
+    })
+}
+
+/// `None` when no pull request is watched, or when anything else, or anything unreadable, is pending.
+fn only_watched_prs(thread: &Value) -> Option<WatchedPrs> {
+    let list = |key: &str| match &thread[key] {
+        Value::Null => Some(&[][..]),
+        value => value.as_array().map(Vec::as_slice),
+    };
+    let mut watched = WatchedPrs::new();
+    for task in list("pendingBackgroundTasks")? {
+        let id = task["taskId"].as_str()?;
+        let (repository, number) = id
+            .strip_prefix("pull-request-watch:github.com/")?
+            .rsplit_once('#')?;
+        watched.insert((repository.to_ascii_lowercase(), number.parse().ok()?));
+    }
+    for pr in list("pullRequests")? {
+        if pr["watching"] == true {
+            if pr["host"] != "github.com" {
+                return None;
+            }
+            watched.insert((
+                pr["repository"].as_str()?.to_owned(),
+                pr["number"].as_u64()?,
+            ));
+        }
+    }
+    (!watched.is_empty()).then_some(watched)
 }
 
 fn parse_listed_threads(page: &Value) -> Vec<ListedThread> {
@@ -1176,6 +1225,11 @@ fn read_snapshot(
             .zip(crate::decide::run_ordinal(run_id).parse::<u64>().ok())
             .is_some_and(|(count, ordinal)| count > ordinal);
 
+    snapshot.run_completed = page["recentRuns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|run| run["runId"] == run_id && run["status"] == "completed");
     snapshot.facts.title = title_of(&page);
     snapshot.facts.run = run_time_ms(&page, run_id, "startedAt")
         .zip(run_time_ms(&page, run_id, "completedAt"))
@@ -1316,6 +1370,7 @@ pub fn parse_pull_requests(list: &Value) -> Vec<PullRequest> {
                     _ => PrState::Unknown,
                 },
                 checks: None,
+                checks_pending: false,
                 opened_ms: None,
                 closed_ms: None,
             })
@@ -1353,6 +1408,8 @@ fn header_snapshot(page: &Value) -> Snapshot {
                 prs.iter()
                     .any(|pr| pr.get("watching") == Some(&Value::Bool(true)))
             }),
+        only_watched: only_watched_prs(thread),
+        run_completed: false,
         driver: None,
         facts: Default::default(),
     }
@@ -1442,6 +1499,61 @@ mod tests {
         let snapshot = header_snapshot(&page);
         assert_eq!(snapshot.pending_background_tasks, 1);
         assert!(snapshot.watching_pull_request && !snapshot.parked());
+    }
+
+    #[test]
+    fn only_a_waiting_thread_with_nothing_but_readable_watches_pending_is_watching() {
+        let watch = |id: &str| json!({"taskId": id, "kind": "monitor", "awaited": true});
+        let ours = watch("pull-request-watch:github.com/org/repo#7");
+        let row = |status: &str, tasks: Value, prs: Value| {
+            json!({"threadId": "t1", "projectId": "p", "itemCount": 9, "status": status, "latestRunId": "r1",
+                   "blockedOnThreadWait": false, "waitingForInput": false,
+                   "pendingBackgroundTasks": tasks, "pullRequests": prs})
+        };
+        let watched = |row: Value| {
+            let threads = parse_live_threads(&json!({"threads": [row]}));
+            let prs = threads[0].watch.as_ref()?.pull_requests.clone();
+            Some(prs.into_iter().collect::<Vec<_>>())
+        };
+        let pr = |number: u64, host: &str, watching: bool| json!({"host": host, "repository": "org/repo", "number": number, "watching": watching});
+        let repo = |number| ("org/repo".to_owned(), number);
+        assert_eq!(
+            watched(row(
+                "waiting",
+                json!([ours]),
+                json!([
+                    pr(7, "github.com", true),
+                    pr(8, "github.com", true),
+                    pr(9, "github.com", false)
+                ])
+            )),
+            Some(vec![repo(7), repo(8)])
+        );
+        let mut blocked = row("waiting", json!([ours]), json!([]));
+        blocked["blockedOnThreadWait"] = json!(true);
+        let mut asked = row("waiting", json!([ours]), json!([]));
+        asked["waitingForInput"] = json!(true);
+        for asleep in [
+            row("running", json!([ours]), json!([])),
+            row("waiting", json!([ours, watch("build")]), json!([])),
+            row(
+                "waiting",
+                json!([watch("pull-request-watch:github.com/org/repo")]),
+                json!([]),
+            ),
+            row(
+                "waiting",
+                json!([watch("pull-request-watch:git.example/org/repo#7")]),
+                json!([]),
+            ),
+            row("waiting", json!(1), json!([pr(7, "github.com", true)])),
+            row("waiting", json!([]), json!([pr(7, "git.example", true)])),
+            row("waiting", json!([]), json!([pr(7, "github.com", false)])),
+            blocked,
+            asked,
+        ] {
+            assert_eq!(watched(asleep.clone()), None, "{asleep}");
+        }
     }
 
     #[test]
@@ -1996,6 +2108,7 @@ mod tests {
             project_id: "p".into(),
             item_count: 3,
             updated_ms: Some(1),
+            watch: None,
         };
         let read = |before: Option<i64>| {
             let id = before.unwrap_or(3) - 1;
@@ -2135,6 +2248,7 @@ mod tests {
                 project_id: "p".into(),
                 item_count: end as u64,
                 updated_ms: None,
+                watch: None,
             };
             let pending = activity.pending("job", Query::Cards, |before| {
                 let pos = before.unwrap_or(end) - 1;

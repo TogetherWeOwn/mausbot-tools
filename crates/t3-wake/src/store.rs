@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{day_end_ms, day_of};
-use crate::decide::{Cap, Routes, Wake, WakeKind, cap};
+use crate::decide::{Cap, Routes, Wake, WakeKind, WatchedPrs, cap};
 
 pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
@@ -48,6 +48,24 @@ pub enum Phase {
     Escalate(String),
     Escalated(String),
     Unresolved(String),
+}
+
+/// A finished run whose thread only waits on pull request watches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Watch {
+    pub run_id: String,
+    pub pull_requests: WatchedPrs,
+    pub checked_ms: i64,
+    pub checks: WatchedChecks,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WatchedChecks {
+    /// Some are pending, or their state is unknown.
+    Unfinished,
+    DoneSince(i64),
+    /// The run was decided. Nothing about it is read again.
+    Decided,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -115,6 +133,9 @@ pub struct State {
     pub conversations: Vec<Conversation>,
     #[serde(default)]
     pub held: Vec<HeldWake>,
+    /// By thread ID.
+    #[serde(default)]
+    pub watches: BTreeMap<String, Watch>,
     #[serde(default)]
     pub outbox: Vec<Queued>,
     #[serde(default)]
