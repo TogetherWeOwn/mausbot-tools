@@ -14,12 +14,13 @@ const { join, resolve } = require("node:path");
 const binary = resolve(process.argv[2] ?? "target/debug/t3-wake");
 const TICK_MS = 70_000;
 const run = (n) => `run:thread:job:ordinal:${n}`;
-const watchTask = {
-  taskId: "pull-request-watch:github.com/org/repo#559",
+const watch = (number) => ({
+  taskId: `pull-request-watch:github.com/org/repo#${number}`,
   kind: "monitor",
-  description: "Watching pull request #559",
+  description: `Watching pull request #${number}`,
   awaited: true,
-};
+});
+const watchTask = watch(559);
 const commandTask = { taskId: "build", runId: run(47), kind: "command", description: "Build", awaited: true };
 
 const counts = (states) => Object.entries(states).map(([state, count]) => ({ state, count }));
@@ -38,6 +39,11 @@ const checks = (inProgress) => JSON.stringify({
 });
 const CLEAR = checks(0);
 const PENDING = checks(1);
+const view = (...conclusions) => JSON.stringify({
+  state: "OPEN",
+  isDraft: false,
+  statusCheckRollup: conclusions.map((conclusion) => ({ status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion })),
+});
 
 function threadOf(world) {
   return {
@@ -47,7 +53,7 @@ function threadOf(world) {
     status: "waiting",
     latestRunId: run(world.run),
     activeRunId: null,
-    pullRequests: [{ host: "github.com", repository: "org/repo", number: 559, state: "open", watching: true }],
+    pullRequests: [{ host: "github.com", repository: "org/repo", number: world.pr, state: "open", watching: true }],
     runCount: world.run,
     itemCount: 2013,
     pendingRequestCount: 0,
@@ -71,6 +77,7 @@ function readTool(world, name, args) {
     return { thread: threadOf(world), items: [], hasMore: false, earlierPosition: null };
   }
   const other = args.threadId !== "job";
+  world.onRead?.();
   const thread = other
     ? { threadId: args.threadId, projectId: "p-1", title: "Other", latestRunId: "other-run:ordinal:1", runCount: 1 }
     : threadOf(world);
@@ -104,12 +111,16 @@ const sender = `#!/bin/sh
 [ "$1" = send ] && printf '%s %s\\n' "$1" "$2" >> "$HOME/sends"
 printf '{"taskId":"task-1","tasks":[]}\\n'
 `;
-// `pr view` only fills in the wake text. The check read is the graphql call.
+// The graphql call counts the checks. Just before a wake, `pr view` reads the pull request again for
+// the wake text, and a check it finds pending must stop that wake.
 const gh = `#!/bin/sh
-[ "$1" = api ] || exit 1
-printf '%s\\n' "$4" >> "$HOME/reads"
-[ -e "$HOME/hang" ] && exec /bin/sleep 30
-exec /bin/cat "$HOME/checks"
+printf '%s\\n' "$1 $4" >> "$HOME/reads"
+answer=view
+[ "$1" = api ] && answer=checks
+[ "$(/bin/cat "$HOME/$answer")" = hang ] && exec /bin/sleep 30
+[ "$(/bin/cat "$HOME/$answer")" = fail ] && exit 1
+[ -e "$HOME/slow" ] && [ "$1" = api ] && /bin/sleep 3
+exec /bin/cat "$HOME/$answer"
 `;
 
 const lines = (path) => fs.readFileSync(path, "utf8").split("\n").filter(Boolean).length;
@@ -118,6 +129,7 @@ async function scenario(name, script) {
   const root = fs.mkdtempSync(join(os.tmpdir(), "t3-wake-watch-"));
   const world = {
     run: 47,
+    pr: 559,
     status: "completed",
     tasks: [watchTask],
     at: new Date(Date.now() - 90_000).toISOString(),
@@ -146,11 +158,16 @@ async function scenario(name, script) {
       T3_WAKE_URL: `http://127.0.0.1:${server.address().port}/mcp`,
     };
     let log = "";
-    // Runs `ticks` passes 70 seconds apart and returns the sends and check reads they made.
-    const tick = async (ticks, answer) => {
-      fs.rmSync(`${root}/hang`, { force: true });
-      if (answer === "hang") fs.writeFileSync(`${root}/hang`, "");
+    const edit = (change) => {
+      const state = JSON.parse(fs.readFileSync(`${root}/state.json`, "utf8"));
+      change(state);
+      fs.writeFileSync(`${root}/state.json`, JSON.stringify(state));
+    };
+    // Runs `ticks` passes 70 seconds apart and returns the sends and GitHub reads they made.
+    const tick = async (ticks, answer, viewed = "fail", slow = false) => {
       fs.writeFileSync(`${root}/checks`, answer);
+      fs.writeFileSync(`${root}/view`, viewed);
+      if (slow) fs.writeFileSync(`${root}/slow`, "");
       const before = [lines(`${root}/sends`), lines(`${root}/reads`)];
       for (let i = 0; i < ticks; i++) {
         const child = spawn(binary, ["--once"], { env, timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] });
@@ -160,16 +177,15 @@ async function scenario(name, script) {
         const [code] = await once(child, "close");
         assert.ifError(requestError);
         assert.equal(code, 0, log);
-        const path = `${root}/state.json`;
-        const state = JSON.parse(fs.readFileSync(path, "utf8"));
         const age = (key, value) => (typeof value === "number" && value > 1e12 ? value - TICK_MS : value);
-        if (state.watches) state.watches = JSON.parse(JSON.stringify(state.watches), age);
-        fs.writeFileSync(path, JSON.stringify(state));
+        edit((state) => {
+          if (state.watches) state.watches = JSON.parse(JSON.stringify(state.watches), age);
+        });
       }
       return { sends: lines(`${root}/sends`) - before[0], reads: lines(`${root}/reads`) - before[1] };
     };
     try {
-      await script({ world, tick, log: () => log });
+      await script({ world, tick, edit, log: () => log });
     } catch (error) {
       console.error(log);
       throw error;
@@ -183,6 +199,13 @@ async function scenario(name, script) {
     server.close();
     fs.rmSync(root, { recursive: true });
   }
+}
+
+// Three clear passes are too few, the fourth wakes, and later passes neither send nor read again.
+async function wakesOnceAfterAFullWait(tick, viewed) {
+  assert.equal((await tick(3, CLEAR, viewed)).sends, 0, "a new 3 minute wait must start");
+  assert.equal((await tick(1, CLEAR, viewed)).sends, 1);
+  assert.deepEqual(await tick(3, CLEAR, viewed), { sends: 0, reads: 0 });
 }
 
 const scenarios = {
@@ -234,11 +257,54 @@ const scenarios = {
     assert.equal((await tick(1, "hang")).sends, 1);
     assert.ok(Date.now() - started < 9_000, "the tick must end soon after its 5 second limit");
   },
+  "another watched pull request on the same run gets its own wait": async ({ world, tick }) => {
+    assert.equal((await tick(3, CLEAR)).sends, 0);
+    world.events = [];
+    world.pr = 560;
+    world.tasks = [watch(560)];
+    await wakesOnceAfterAFullWait(tick);
+  },
+  "a watch added after the checks were read stops the wake": async ({ world, tick }) => {
+    assert.equal((await tick(3, CLEAR)).sends, 0);
+    world.events = [];
+    world.onRead = () => {
+      world.pr = 560;
+      world.tasks = [watch(560)];
+    };
+    assert.equal((await tick(1, CLEAR)).sends, 0);
+    world.onRead = undefined;
+    await wakesOnceAfterAFullWait(tick);
+  },
+  "a check pending in the last read stops the wake, even beside a failed one": async ({ world, tick }) => {
+    assert.equal((await tick(3, CLEAR)).sends, 0);
+    world.events = [];
+    assert.equal((await tick(1, CLEAR, view("SUCCESS", ""))).sends, 0);
+    assert.equal((await tick(3, CLEAR)).sends, 0);
+    assert.equal((await tick(1, CLEAR, view("FAILURE", ""))).sends, 0);
+    await wakesOnceAfterAFullWait(tick, view("SUCCESS", "FAILURE"));
+  },
+  "a wake over the hourly cap is checked again before it goes out": async ({ world, tick, edit }) => {
+    assert.equal((await tick(3, CLEAR)).sends, 0);
+    world.events = [];
+    const sent = { thread_id: "job", kind: "parked", bot: "bot-lead", event_ms: 0, sent_ms: Date.now(), notice: false, acted: true };
+    edit((state) => (state.wakes = [1, 2, 3, 4, 5, 6, 7].map((n) => ({ ...sent, send_id: `earlier-${n}` }))));
+    assert.equal((await tick(1, CLEAR)).sends, 0);
+    edit((state) => (state.wakes = []));
+    assert.equal((await tick(1, PENDING)).sends, 0);
+    await wakesOnceAfterAFullWait(tick);
+  },
+  "the last read shares the 5 second limit": async ({ world, tick }) => {
+    assert.equal((await tick(3, CLEAR)).sends, 0);
+    world.events = [];
+    const started = Date.now();
+    assert.deepEqual(await tick(1, CLEAR, "hang", true), { sends: 1, reads: 2 });
+    assert.ok(Date.now() - started < 9_000, "3 seconds of counting leave 2 for the last read");
+  },
 };
 
 (async () => {
-  let failed = 0;
-  for (const [name, script] of Object.entries(scenarios)) failed += (await scenario(name, script)) ? 0 : 1;
+  const passed = await Promise.all(Object.entries(scenarios).map(([name, script]) => scenario(name, script)));
+  const failed = passed.filter((ok) => !ok).length;
   console.log(failed ? `${failed} failed` : "watch replay passed");
   process.exitCode = failed ? 1 : 0;
 })();
