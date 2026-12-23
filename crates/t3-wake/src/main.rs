@@ -18,7 +18,10 @@ use decide::{
 };
 use mcp::{ListedThread, Mcp, McpError};
 use openmausbot::{Directory, Task};
-use store::{FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord, days_to_log, summarize};
+use store::{
+    ALERT_THREAD, Conversation, FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord,
+    days_to_log, summarize,
+};
 
 const STREAMS: [&str; 3] = [
     "thread.needs_input",
@@ -1046,7 +1049,7 @@ impl Target {
                 conversation: Some(id.to_owned()),
             };
         }
-        match state.conversation_for(bot, thread_id) {
+        match state.conversation_for(bot, thread_id, now_ms()) {
             Some(id) => Self {
                 to: "saved",
                 conversation: Some(id.to_owned()),
@@ -1081,8 +1084,14 @@ fn deliver(
         None => send(Task::New { title: &title() }),
     };
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
-    if target.to != "driver" && target.to != "fresh" {
-        state.remember_conversation(bot, thread_id, &conversation, now_ms());
+    if target.to != "driver" {
+        state.remember_conversation(Conversation {
+            bot: bot.to_owned(),
+            thread_id: thread_id.to_owned(),
+            conversation_id: conversation.clone(),
+            used_ms: now_ms(),
+            fresh,
+        });
     }
     Ok((conversation, target.to))
 }
@@ -1125,7 +1134,7 @@ fn alert_auth(
         state,
         routes.fresh_for(bot),
         bot,
-        "t3-wake",
+        ALERT_THREAD,
         None,
         || "T3: t3-wake alerts".to_owned(),
         |task| send(bot, task, &id, text),
@@ -1378,7 +1387,13 @@ mod tests {
     #[test]
     fn a_fresh_bot_gets_a_new_conversation_even_when_one_is_saved() {
         let mut state = State::default();
-        state.remember_conversation("bot-e", "t-1", "conv-saved", 0);
+        state.remember_conversation(Conversation {
+            bot: "bot-e".into(),
+            thread_id: "t-1".into(),
+            conversation_id: "conv-saved".into(),
+            used_ms: now_ms(),
+            fresh: false,
+        });
         let normal = Target::pick(&state, "bot-e", "t-1", Some("conv-driver"), false);
         assert_eq!(normal.conversation.as_deref(), Some("conv-driver"));
         let saved = Target::pick(&state, "bot-e", "t-1", None, false);
@@ -2223,6 +2238,50 @@ mod tests {
             panic!("terminal")
         });
         fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_conversation_is_recorded_but_never_reused_and_a_drivers_is_not_recorded() {
+        let config = scratch("fresh");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let mut routes = routes();
+        routes.bots.insert("driver".into(), "bot-driver".into());
+        routes.fresh.push("bot-lead".into());
+        let mut state = State::default();
+        let opened = std::cell::Cell::new(0);
+        let wake = |state: &mut State, routes: &Routes, via: Via| {
+            let mut queued = pending("t-1", Some("p-1"));
+            queued.wake.via = Some(via);
+            if via == Via::Lead {
+                queued.wake.bot = "bot-lead".into();
+                queued.wake.conversation = None;
+            }
+            state.queue(queued);
+            flush_outbox(&config, &mcp, routes, state, |_, task, _, _| match task {
+                Task::Existing(id) => Ok(id.to_owned()),
+                Task::New { .. } => {
+                    opened.set(opened.get() + 1);
+                    Ok(format!("conv-{}", opened.get()))
+                }
+            });
+        };
+        wake(&mut state, &routes, Via::Driver);
+        wake(&mut state, &routes, Via::Lead);
+        wake(&mut state, &routes, Via::Lead);
+        routes.fresh.clear();
+        wake(&mut state, &routes, Via::Lead);
+        wake(&mut state, &routes, Via::Lead);
+        assert_eq!(
+            conversations(&state),
+            ["conv-1", "conv-2", "conv-3"],
+            "one per fresh wake, then one shared by the last two"
+        );
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    fn conversations(state: &State) -> Vec<&str> {
+        let ids = state.conversations.iter();
+        ids.map(|c| c.conversation_id.as_str()).collect()
     }
 
     #[test]
