@@ -27,3 +27,4 @@ Start with the [development runbook](./operations/00_development.md),
 
 - [00 · Development and local builds](./operations/00_development.md)
 - [03 · Release](./operations/03_release.md)
+- [Actions event policies](../.github/workflows/README.md)
