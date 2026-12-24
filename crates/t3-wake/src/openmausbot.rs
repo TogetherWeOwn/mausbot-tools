@@ -155,7 +155,7 @@ impl Api {
             })
     }
 
-    /// Parses the reply as it arrives, so its size costs no memory. `None` is a 404.
+    /// `None` is a 404.
     fn get<T: DeserializeOwned>(&self, path: &str, limit: Duration) -> Result<Option<T>, ApiError> {
         let mut response = self
             .agent
@@ -186,9 +186,12 @@ impl Api {
         bot: &str,
         left: impl Fn() -> Duration,
     ) -> Result<Option<Record>, ApiError> {
+        let bot = bot.trim();
+        if bot.is_empty() {
+            return Err("no bot is named".to_owned().into());
+        }
         let is_id = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        if !bot.is_empty()
-            && bot.chars().all(is_id)
+        if bot.chars().all(is_id)
             && let Some(record) = self.record(bot, left())?
         {
             return Ok(Some(record));

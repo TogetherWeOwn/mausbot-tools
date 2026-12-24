@@ -2563,9 +2563,7 @@ mod tests {
         batches: std::cell::RefCell<Vec<usize>>,
         archive_fails: std::cell::Cell<bool>,
         limits: std::cell::RefCell<Vec<Duration>>,
-        /// Calls of `bots get`, which loads the lists of every bot into memory.
         cli_reads: std::cell::Cell<usize>,
-        /// The server `whoami` names. Without one, `whoami` fails.
         server: Option<String>,
     }
 
@@ -2602,6 +2600,9 @@ mod tests {
                     .as_ref()
                     .map(|url| json!({"ok": true, "url": url}).to_string())
                     .ok_or_else(|| "openmausbot exited exit status: 2".into()),
+                ["bots", "get", bot, "--json"] if bot.trim().is_empty() => {
+                    Err("openmausbot exited exit status: 2".into())
+                }
                 ["bots", "get", "bot-deleted", "--json"] => {
                     Err("openmausbot exited exit status: 7".into())
                 }
@@ -2653,7 +2654,6 @@ mod tests {
         state
     }
 
-    /// Answers each path with its status and body, and any other path with a 404.
     fn fake_api(replies: Vec<(&'static str, u16, String)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2697,7 +2697,7 @@ mod tests {
             {"id": "bot-lead", "name": "Lead Bot", "tasks": []},
             {"id": "bot-other", "name": "Other", "tasks": []},
         ]});
-        for bot_name in ["bot-lead", " lead bot"] {
+        for bot_name in ["bot-lead", " bot-lead ", " lead bot"] {
             let url = fake_api(vec![
                 (LEAD, 200, record.to_string()),
                 (LISTING, 200, listing.to_string()),
@@ -2743,6 +2743,24 @@ mod tests {
             assert_eq!(state.conversations.len(), kept, "{case}");
             assert!(bot.batches.borrow().is_empty(), "{case}");
             assert_eq!(bot.cli_reads.get(), 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_blank_bot_is_unreadable_and_keeps_its_conversations() {
+        let listing = json!({"bots": [{"id": "bot-lead", "name": "Lead"}]}).to_string();
+        let tasks = [task("conv-t-settled")];
+        for blank in ["", " \t"] {
+            for bot in [
+                FakeBot::new(tasks.clone()),
+                FakeBot::behind_api(&tasks, fake_api(vec![(LISTING, 200, listing.clone())])),
+            ] {
+                let mut state = opened(&["t-settled"]);
+                state.conversations[0].bot = blank.into();
+                bot.pass(&scratch("blank"), &mut state);
+                assert_eq!(conversations(&state), ["conv-t-settled"], "{blank:?}");
+                assert!(bot.batches.borrow().is_empty(), "{blank:?}");
+            }
         }
     }
 
