@@ -36,15 +36,15 @@ const fail = (message) => { save(); console.error(message); process.exit(1); };
 if (group !== "pr") fail("unexpected gh " + group);
 if (command === "list") {
   if (state.failLists > 0) { state.failLists -= 1; fail("HTTP 502"); }
-  const open = state.prs.filter((pr) => pr.head === flag("--head") && pr.base === flag("--base"));
-  console.log(JSON.stringify(open));
+  const matches = (pr) => ["head", "base", "state"].every((name) => pr[name] === flag("--" + name));
+  console.log(JSON.stringify(state.prs.filter(matches)));
 } else if (command === "create") {
   if (state.failCreates > 0) { state.failCreates -= 1; fail("HTTP 502"); }
   if (state.rival) { state.prs.push(state.rival); delete state.rival; }
-  const same = (pr) => !pr.isCrossRepository && pr.head === flag("--head") && pr.base === flag("--base");
+  const same = (pr) => pr.state === "open" && !pr.isCrossRepository && pr.head === flag("--head") && pr.base === flag("--base");
   if (state.prs.some(same)) fail("a pull request for this branch already exists");
   const url = "https://github.test/pull/" + (state.prs.length + 1);
-  const pr = { url, isCrossRepository: false };
+  const pr = { url, state: "open", isCrossRepository: false };
   for (const name of ["head", "base", "title", "body"]) pr[name] = flag("--" + name);
   state.prs.push(pr);
   if (state.loseReply) { state.loseReply = false; fail("connection reset"); }
@@ -187,6 +187,16 @@ test("keeps a branch that was brought up to date with main", (t) => {
   assert.equal(repo.pulls().length, 1);
 });
 
+for (const state of ["closed", "merged"]) {
+  test(`opens a new pull request when the earlier one is ${state} and main lacks the version`, (t) => {
+    const url = "https://github.test/pull/1";
+    const earlier = { url, state, isCrossRepository: false, head: BRANCH, base: "main" };
+    const repo = setup(t, { prs: [earlier] });
+    assertSucceeded(repo.run());
+    assert.deepEqual(repo.pulls().map((pr) => pr.state), [state, "open"]);
+  });
+}
+
 test("retries a failed create", (t) => {
   const repo = setup(t, { failCreates: 2 });
   assertSucceeded(repo.run());
@@ -208,7 +218,7 @@ for (const [when, failCreates] of [["first", 0], ["last", 2]]) {
 
   test(`uses a pull request that someone else opens just before the ${when} create`, (t) => {
     const url = "https://github.test/pull/77";
-    const rival = { url, isCrossRepository: false, head: BRANCH, base: "main" };
+    const rival = { url, state: "open", isCrossRepository: false, head: BRANCH, base: "main" };
     const repo = setup(t, { failCreates, rival });
     const result = repo.run();
     assertSucceeded(result);
@@ -245,7 +255,7 @@ test("refuses a branch that holds anything else and leaves it as it was", (t) =>
 });
 
 test("a fork's pull request from the same branch name does not count", (t) => {
-  const fork = { url: "https://github.test/pull/1", isCrossRepository: true };
+  const fork = { url: "https://github.test/pull/1", state: "open", isCrossRepository: true };
   const repo = setup(t, { prs: [{ ...fork, head: BRANCH, base: "main" }] });
   assertSucceeded(repo.run());
   assert.equal(repo.pulls().filter((pr) => !pr.isCrossRepository).length, 1);

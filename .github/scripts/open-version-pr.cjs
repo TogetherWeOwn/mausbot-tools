@@ -79,7 +79,7 @@ function pullRequestBody({ tag, version, repositoryUrl, runId }) {
 
 - CI waits for approval, because a workflow opened this pull request. Someone with write access selects **Approve workflows to run**. The wait expires after 30 days.
 - It needs the same review as any other change.
-- Close it if \`${BASE}\` already records a later version.
+- Close it if \`${BASE}\` already records a later stable release.
 
 Opened by [this release run](${repositoryUrl}/actions/runs/${runId}).
 `;
