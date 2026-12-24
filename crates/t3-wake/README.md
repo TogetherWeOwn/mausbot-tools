@@ -123,7 +123,7 @@ A driver line can name a conversation t3-wake opened for another thread. From th
 
 Wakes wait while a pass runs, so every step gets only the time left: thread reads end after 5 seconds and the whole pass after 10. Anything left over, unreadable or failed is tried again in the next pass. The log line `archived bot=… conversations=… already_gone=…` counts what was archived and what someone had already archived or deleted.
 
-Each `openmausbot` command that names a bot loads the conversations of every bot at once, which would outgrow the service's memory limit. So a pass asks `openmausbot whoami` for the server, reads each bot's own list from that server's API and keeps only what it needs. A server on another computer, or one that wants a sign-in for local reads (`OMB_LOOPBACK_TRUST=service`), is still read with `openmausbot bots get`. `openmausbot threads archive` has no smaller read, so a pass that archives something still loads every list.
+`openmausbot bots get` loads the conversations of every bot at once, which would outgrow the service's memory limit. So a pass asks `openmausbot whoami` for the server, reads each bot's own list from that server's API and keeps only what it needs. A server on another computer, or one that wants a sign-in for local reads (`OMB_LOOPBACK_TRUST=service`), is still read with `openmausbot bots get`. `openmausbot threads archive` has no smaller read, so a pass that archives something still loads every list.
 
 If the thread is used again later, its next wake opens a new conversation. A message sent to an archived conversation reopens it in OpenMausBot.
 

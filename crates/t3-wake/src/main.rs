@@ -2600,7 +2600,10 @@ mod tests {
                     .as_ref()
                     .map(|url| json!({"ok": true, "url": url}).to_string())
                     .ok_or_else(|| "openmausbot exited exit status: 2".into()),
-                ["bots", "get", bot, "--json"] if bot.trim().is_empty() => {
+                ["bots", "get", bot, "--json"]
+                    if bot.starts_with('-')
+                        || bot.chars().all(|c| " \t\u{feff}\u{3000}".contains(c)) =>
+                {
                     Err("openmausbot exited exit status: 2".into())
                 }
                 ["bots", "get", "bot-deleted", "--json"] => {
@@ -2694,10 +2697,17 @@ mod tests {
         tasks[2]["archivedAt"] = json!(1);
         let record = json!({"bot": {"id": "bot-lead", "name": "Lead Bot", "tasks": tasks}});
         let listing = json!({"bots": [
-            {"id": "bot-lead", "name": "Lead Bot", "tasks": []},
+            {"id": "bot-lead", "name": "\u{feff} Lead Bot\u{a0}", "tasks": []},
             {"id": "bot-other", "name": "Other", "tasks": []},
         ]});
-        for bot_name in ["bot-lead", " bot-lead ", " lead bot"] {
+        for bot_name in [
+            "bot-lead",
+            " bot-lead ",
+            "\u{feff}bot-lead",
+            " \u{feff}\tbot-lead\u{3000}\u{feff} ",
+            " lead bot",
+            "\u{feff}LEAD BOT\u{2028}",
+        ] {
             let url = fake_api(vec![
                 (LEAD, 200, record.to_string()),
                 (LISTING, 200, listing.to_string()),
@@ -2747,20 +2757,39 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_bot_is_unreadable_and_keeps_its_conversations() {
+    fn a_bot_the_cli_refuses_to_read_keeps_its_conversations() {
         let listing = json!({"bots": [{"id": "bot-lead", "name": "Lead"}]}).to_string();
         let tasks = [task("conv-t-settled")];
-        for blank in ["", " \t"] {
+        for refused in ["", " \t", "\u{feff}", " \u{feff}\u{3000}", "-x"] {
             for bot in [
                 FakeBot::new(tasks.clone()),
                 FakeBot::behind_api(&tasks, fake_api(vec![(LISTING, 200, listing.clone())])),
             ] {
                 let mut state = opened(&["t-settled"]);
-                state.conversations[0].bot = blank.into();
-                bot.pass(&scratch("blank"), &mut state);
-                assert_eq!(conversations(&state), ["conv-t-settled"], "{blank:?}");
-                assert!(bot.batches.borrow().is_empty(), "{blank:?}");
+                state.conversations[0].bot = refused.into();
+                bot.pass(&scratch("refused"), &mut state);
+                assert_eq!(conversations(&state), ["conv-t-settled"], "{refused:?}");
+                assert!(bot.batches.borrow().is_empty(), "{refused:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_next_line_character_is_part_of_the_name_as_in_the_cli() {
+        let lead = json!({"bot": {"tasks": [task("conv-t-settled")]}}).to_string();
+        for (saved, listed) in [
+            ("\u{85}bot-lead", "Lead"),
+            ("\u{85}lead", "Lead"),
+            ("lead", "Lead\u{85}"),
+        ] {
+            let listing = json!({"bots": [{"id": "bot-lead", "name": listed}]}).to_string();
+            let url = fake_api(vec![(LEAD, 200, lead.clone()), (LISTING, 200, listing)]);
+            let mut state = opened(&["t-settled"]);
+            state.conversations[0].bot = saved.into();
+            let bot = FakeBot::behind_api(&[task("conv-t-settled")], url);
+            bot.pass(&scratch("next-line"), &mut state);
+            assert!(bot.batches.borrow().is_empty(), "{saved:?} {listed:?}");
+            assert!(state.conversations.is_empty(), "{saved:?} {listed:?}");
         }
     }
 

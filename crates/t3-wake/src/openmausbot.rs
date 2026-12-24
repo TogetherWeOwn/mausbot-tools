@@ -129,8 +129,12 @@ impl From<String> for ApiError {
     }
 }
 
-/// OpenMausBot's own API, for reads the CLI cannot narrow: each of its commands loads the
-/// conversations of every bot into memory at once.
+/// `trim` as in JavaScript, which the CLI matches bots with. It differs from Rust's in two characters.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
+/// OpenMausBot's own API. `openmausbot bots get` loads the conversations of every bot at once.
 pub struct Api {
     agent: ureq::Agent,
     url: String,
@@ -155,7 +159,6 @@ impl Api {
             })
     }
 
-    /// `None` is a 404.
     fn get<T: DeserializeOwned>(&self, path: &str, limit: Duration) -> Result<Option<T>, ApiError> {
         let mut response = self
             .agent
@@ -186,7 +189,7 @@ impl Api {
         bot: &str,
         left: impl Fn() -> Duration,
     ) -> Result<Option<Record>, ApiError> {
-        let bot = bot.trim();
+        let bot = js_trim(bot);
         if bot.is_empty() {
             return Err("no bot is named".to_owned().into());
         }
@@ -200,7 +203,7 @@ impl Api {
         let bots = listed
             .ok_or_else(|| "openmausbot API has no bot list".to_owned())?
             .bots;
-        let lower = |name: &str| name.trim().to_lowercase();
+        let lower = |name: &str| js_trim(name).to_lowercase();
         let named: Vec<&Named> = match bots.iter().find(|b| b.id == bot) {
             Some(found) => vec![found],
             None => bots
@@ -241,6 +244,8 @@ pub fn standings(
     left: impl Fn() -> Duration,
     run: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<HashMap<String, Standing>, String> {
+    // The CLI takes a leading dash for an option and refuses it.
+    let api = api.filter(|_| !bot.starts_with('-'));
     let record = match api.map(|api| api.find_record(bot, left)) {
         Some(Ok(record)) => record,
         Some(Err(ApiError::Failed(why))) => return Err(why),
