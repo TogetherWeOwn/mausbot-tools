@@ -19,4 +19,4 @@ Preconditions: Ticks 1 and 2 of the restart check delivered the wakes. The helpe
 
 ## Gotchas
 
-The stub always reports an idle conversation. The Rust tests cover conversations in use, failed calls and unreadable threads.
+The stub always reports an idle conversation and a CLI that is not signed in. The Rust tests cover conversations in use, failed calls and unreadable threads.

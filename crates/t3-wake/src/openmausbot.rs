@@ -141,9 +141,13 @@ pub struct Api {
 }
 
 impl Api {
-    /// The server the CLI uses, when it is on this computer. By default it answers local reads without a token.
+    /// The server the CLI uses, when it is on this computer and the CLI has no sign-in there.
+    /// A signed-in CLI can see other bots than a read without its token.
     pub fn find(run: impl Fn(&[&str]) -> Result<String, String>) -> Option<Self> {
         let reply: Value = serde_json::from_str(&run(&["whoami", "--json"]).ok()?).ok()?;
+        if reply.pointer("/session/kind")?.as_str()? != "loopback" {
+            return None;
+        }
         let url = reply.get("url")?.as_str()?;
         let local = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"];
         local

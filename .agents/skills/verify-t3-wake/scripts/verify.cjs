@@ -89,7 +89,7 @@ async function respond(req, res, polls) {
 const sender = `#!/bin/sh
 if [ "$1" = whoami ]; then
   echo "$*" >> "$HOME/calls"
-  printf '{"url":"%s"}\\n' "\${T3_WAKE_URL%/mcp}"
+  printf '{"url":"%s","session":{"kind":"loopback"}}\\n' "\${T3_WAKE_URL%/mcp}"
   exit
 fi
 printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"

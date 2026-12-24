@@ -2564,7 +2564,7 @@ mod tests {
         archive_fails: std::cell::Cell<bool>,
         limits: std::cell::RefCell<Vec<Duration>>,
         cli_reads: std::cell::Cell<usize>,
-        server: Option<String>,
+        whoami: Option<Value>,
     }
 
     fn task(id: &str) -> Value {
@@ -2580,13 +2580,13 @@ mod tests {
                 archive_fails: std::cell::Cell::new(false),
                 limits: std::cell::RefCell::default(),
                 cli_reads: std::cell::Cell::default(),
-                server: None,
+                whoami: None,
             }
         }
 
         fn behind_api(tasks: &[Value], url: String) -> Self {
             Self {
-                server: Some(url),
+                whoami: Some(json!({"url": url, "session": {"kind": "loopback"}})),
                 ..Self::new(tasks.iter().cloned())
             }
         }
@@ -2596,9 +2596,9 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
             match args {
                 ["whoami", "--json"] => self
-                    .server
+                    .whoami
                     .as_ref()
-                    .map(|url| json!({"ok": true, "url": url}).to_string())
+                    .map(Value::to_string)
                     .ok_or_else(|| "openmausbot exited exit status: 2".into()),
                 ["bots", "get", bot, "--json"]
                     if bot.starts_with('-')
@@ -2770,6 +2770,39 @@ mod tests {
                 bot.pass(&scratch("refused"), &mut state);
                 assert_eq!(conversations(&state), ["conv-t-settled"], "{refused:?}");
                 assert!(bot.batches.borrow().is_empty(), "{refused:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_local_owner_reads_the_api_because_others_see_different_bots() {
+        let lead = json!({"id": "bot-lead", "name": "Lead"});
+        let mut busy = task("conv-t-settled");
+        busy["busy"] = json!(true);
+        let local_views = [
+            ("Lead", json!([lead, {"id": "bot-hidden", "name": "Lead"}])),
+            ("Lead", json!([])),
+            ("bot-lead", json!([lead])),
+        ];
+        for session in [
+            json!({"kind": "session"}),
+            json!({"kind": "something-new"}),
+            json!({}),
+            Value::Null,
+        ] {
+            for (saved, bots) in &local_views {
+                let record = json!({"bot": {"tasks": [busy]}}).to_string();
+                let url = fake_api(vec![
+                    (LEAD, 200, record),
+                    (LISTING, 200, json!({ "bots": bots }).to_string()),
+                ]);
+                let mut state = opened(&["t-settled"]);
+                state.conversations[0].bot = (*saved).into();
+                let mut bot = FakeBot::new([task("conv-t-settled")]);
+                bot.whoami = Some(json!({"url": url, "session": session}));
+                bot.pass(&scratch("signed-in"), &mut state);
+                assert_eq!(bot.archived(), ["conv-t-settled"], "{session} {bots}");
+                assert!(state.conversations.is_empty(), "{session} {bots}");
             }
         }
     }
