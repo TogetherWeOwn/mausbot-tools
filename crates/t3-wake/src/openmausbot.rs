@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::cli;
@@ -72,6 +74,22 @@ struct Record {
 }
 
 #[derive(serde::Deserialize)]
+struct BotReply {
+    bot: Record,
+}
+
+#[derive(serde::Deserialize)]
+struct Named {
+    id: String,
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct BotsReply {
+    bots: Vec<Named>,
+}
+
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Conversation {
     thread_id: String,
@@ -99,19 +117,146 @@ impl Conversation {
     }
 }
 
+enum ApiError {
+    /// The server wants a sign-in, which only the CLI has.
+    SignIn,
+    Failed(String),
+}
+
+impl From<String> for ApiError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+/// `trim` as in JavaScript, which the CLI matches bots with. It differs from Rust's in two characters.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
+/// OpenMausBot's own API. `openmausbot bots get` loads the conversations of every bot at once.
+pub struct Api {
+    agent: ureq::Agent,
+    url: String,
+}
+
+impl Api {
+    /// The server the CLI uses, when it is on this computer and the CLI has no sign-in there.
+    /// A signed-in CLI can see other bots than a read without its token.
+    pub fn find(run: impl Fn(&[&str]) -> Result<String, String>) -> Option<Self> {
+        let reply: Value = serde_json::from_str(&run(&["whoami", "--json"]).ok()?).ok()?;
+        if reply.pointer("/session/kind")?.as_str()? != "loopback" {
+            return None;
+        }
+        let url = reply.get("url")?.as_str()?;
+        let local = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"];
+        local
+            .iter()
+            .any(|host| url.starts_with(host))
+            .then(|| Self {
+                agent: ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .proxy(None)
+                    .build()
+                    .into(),
+                url: url.to_owned(),
+            })
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, limit: Duration) -> Result<Option<T>, ApiError> {
+        let mut response = self
+            .agent
+            .get(format!("{}{path}", self.url))
+            .config()
+            .timeout_global(Some(limit))
+            .build()
+            .call()
+            .map_err(|e| format!("openmausbot API: {e}"))?;
+        match response.status().as_u16() {
+            200 => serde_json::from_reader(BufReader::new(response.body_mut().as_reader()))
+                .map(Some)
+                .map_err(|e| format!("openmausbot API sent no bot record: {e}").into()),
+            401 | 403 => Err(ApiError::SignIn),
+            404 => Ok(None),
+            status => Err(format!("openmausbot API: HTTP {status}").into()),
+        }
+    }
+
+    fn record(&self, id: &str, limit: Duration) -> Result<Option<Record>, ApiError> {
+        let reply: Option<BotReply> = self.get(&format!("/api/bots/{id}?messages=0"), limit)?;
+        Ok(reply.map(|reply| reply.bot))
+    }
+
+    /// `None` when there is no such bot. Takes an id, or a name as the CLI matches it.
+    fn find_record(
+        &self,
+        bot: &str,
+        left: impl Fn() -> Duration,
+    ) -> Result<Option<Record>, ApiError> {
+        let bot = js_trim(bot);
+        if bot.is_empty() {
+            return Err("no bot is named".to_owned().into());
+        }
+        let is_id = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if bot.chars().all(is_id)
+            && let Some(record) = self.record(bot, left())?
+        {
+            return Ok(Some(record));
+        }
+        let listed: Option<BotsReply> = self.get("/api/bots?messages=0&threads=page", left())?;
+        let bots = listed
+            .ok_or_else(|| "openmausbot API has no bot list".to_owned())?
+            .bots;
+        let lower = |name: &str| js_trim(name).to_lowercase();
+        let named: Vec<&Named> = match bots.iter().find(|b| b.id == bot) {
+            Some(found) => vec![found],
+            None => bots
+                .iter()
+                .filter(|b| lower(&b.name) == lower(bot))
+                .collect(),
+        };
+        match named[..] {
+            [] => Ok(None),
+            [one] => match self.record(&one.id, left())? {
+                None => Err("openmausbot API lists the bot but has no record of it"
+                    .to_owned()
+                    .into()),
+                found => Ok(found),
+            },
+            _ => Err(format!("{} bots have this name", named.len()).into()),
+        }
+    }
+}
+
+fn cli_record(
+    bot: &str,
+    run: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<Option<Record>, String> {
+    let reply = match run(&["bots", "get", bot, "--json"]) {
+        Err(why) if cli::not_found(&why) => return Ok(None),
+        reply => reply?,
+    };
+    serde_json::from_str(&reply)
+        .map(Some)
+        .map_err(|e| format!("openmausbot printed no bot record: {e}"))
+}
+
 pub fn standings(
     bot: &str,
     now_ms: i64,
+    api: Option<&Api>,
+    left: impl Fn() -> Duration,
     run: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<HashMap<String, Standing>, String> {
-    let reply = match run(&["bots", "get", bot, "--json"]) {
-        Err(why) if cli::not_found(&why) => return Ok(HashMap::new()),
-        reply => reply?,
+    // The CLI takes a leading dash for an option and refuses it.
+    let api = api.filter(|_| !bot.starts_with('-'));
+    let record = match api.map(|api| api.find_record(bot, left)) {
+        Some(Ok(record)) => record,
+        Some(Err(ApiError::Failed(why))) => return Err(why),
+        Some(Err(ApiError::SignIn)) | None => cli_record(bot, run)?,
     };
-    let record: Record = serde_json::from_str(&reply)
-        .map_err(|e| format!("openmausbot printed no bot record: {e}"))?;
     Ok(record
-        .tasks
+        .map_or_else(Vec::new, |record| record.tasks)
         .into_iter()
         .map(|task| {
             let standing = task.standing(now_ms);

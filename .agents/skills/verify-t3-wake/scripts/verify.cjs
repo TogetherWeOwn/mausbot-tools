@@ -25,9 +25,8 @@ const streams = {
   "thread.input_resolved": [{ threadId: "ask", requestId: "q1" }],
 };
 const archiving = ["bot-approval", "bot-lead"].flatMap((bot) => [
-  `bots get ${bot} --json`,
   `threads archive ${bot} task-${bot}`,
-]);
+]).concat("whoami --json");
 const occurredAt = new Date(Date.now() - 90_000).toISOString();
 let settled = false;
 
@@ -54,6 +53,15 @@ function readTool(name, { threadId, afterPosition, beforePosition, view }) {
 }
 
 async function respond(req, res, polls) {
+  const bot = /^\/api\/bots\/([\w-]+)\?messages=0$/.exec(req.url)?.[1];
+  if (bot) {
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.authorization, undefined, "T3 token sent to OpenMausBot");
+    console.log("GET", req.url);
+    const idle = { activity: "idle", busy: false, waitingForTeammates: false, updatedAt: 0 };
+    res.end(JSON.stringify({ bot: { id: bot, tasks: [{ threadId: `task-${bot}`, ...idle }] } }));
+    return;
+  }
   let body = "";
   for await (const chunk of req) body += chunk;
   assert.equal(req.url, "/mcp");
@@ -79,11 +87,12 @@ async function respond(req, res, polls) {
 }
 
 const sender = `#!/bin/sh
-printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"
-if [ "$1" = bots ]; then
-  printf '{"tasks":[{"threadId":"task-%s","activity":"idle","busy":false,"waitingForTeammates":false,"updatedAt":0}]}\\n' "$3"
+if [ "$1" = whoami ]; then
+  echo "$*" >> "$HOME/calls"
+  printf '{"url":"%s","session":{"kind":"loopback"}}\\n' "\${T3_WAKE_URL%/mcp}"
   exit
 fi
+printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"
 task=$4
 if [ "$task" = new ]; then task=task-$2; fi
 printf '{"taskId":"%s"}\\n' "$task"

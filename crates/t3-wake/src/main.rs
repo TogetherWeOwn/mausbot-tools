@@ -17,7 +17,7 @@ use decide::{
     WakeKind, bundle_send_id, bundle_text, cap, cap_notice, decide, held_still_stands,
 };
 use mcp::{ListedThread, LiveThread, Mcp, McpError};
-use openmausbot::{Directory, Standing, Task};
+use openmausbot::{Api, Directory, Standing, Task};
 use store::{
     ALERT_THREAD, Conversation, FOLLOWUP_MS, Phase, Queued, Recovery, State, WakeRecord, Watch,
     WatchedChecks, days_to_log, summarize,
@@ -1536,7 +1536,8 @@ fn archive_finished(
 ) {
     let started = Instant::now();
     let mcp = mcp.until(started + ARCHIVE_READS);
-    let run = |args: &[&str]| run(args, ARCHIVE_PASS.saturating_sub(started.elapsed()));
+    let left = || ARCHIVE_PASS.saturating_sub(started.elapsed());
+    let run = |args: &[&str]| run(args, left());
     let threads: HashSet<&str> = state
         .conversations
         .iter()
@@ -1572,12 +1573,16 @@ fn archive_finished(
             ready.entry(&c.bot).or_default().insert(&c.conversation_id);
         }
     }
+    if ready.is_empty() {
+        return;
+    }
+    let api = Api::find(run);
     let mut done: HashSet<String> = HashSet::new();
     for (bot, ids) in ready {
         if started.elapsed() >= ARCHIVE_LAST_START {
             break;
         }
-        let standings = match openmausbot::standings(bot, now_ms(), run) {
+        let standings = match openmausbot::standings(bot, now_ms(), api.as_ref(), left, run) {
             Ok(standings) => standings,
             Err(why) => {
                 log!("archive bot={bot} unreadable: {why}");
@@ -2558,6 +2563,8 @@ mod tests {
         batches: std::cell::RefCell<Vec<usize>>,
         archive_fails: std::cell::Cell<bool>,
         limits: std::cell::RefCell<Vec<Duration>>,
+        cli_reads: std::cell::Cell<usize>,
+        whoami: Option<Value>,
     }
 
     fn task(id: &str) -> Value {
@@ -2572,6 +2579,15 @@ mod tests {
                 batches: std::cell::RefCell::default(),
                 archive_fails: std::cell::Cell::new(false),
                 limits: std::cell::RefCell::default(),
+                cli_reads: std::cell::Cell::default(),
+                whoami: None,
+            }
+        }
+
+        fn behind_api(tasks: &[Value], url: String) -> Self {
+            Self {
+                whoami: Some(json!({"url": url, "session": {"kind": "loopback"}})),
+                ..Self::new(tasks.iter().cloned())
             }
         }
 
@@ -2579,10 +2595,22 @@ mod tests {
             self.limits.borrow_mut().push(limit);
             thread::sleep(Duration::from_millis(20));
             match args {
+                ["whoami", "--json"] => self
+                    .whoami
+                    .as_ref()
+                    .map(Value::to_string)
+                    .ok_or_else(|| "openmausbot exited exit status: 2".into()),
+                ["bots", "get", bot, "--json"]
+                    if bot.starts_with('-')
+                        || bot.chars().all(|c| " \t\u{feff}\u{3000}".contains(c)) =>
+                {
+                    Err("openmausbot exited exit status: 2".into())
+                }
                 ["bots", "get", "bot-deleted", "--json"] => {
                     Err("openmausbot exited exit status: 7".into())
                 }
                 ["bots", "get", bot, "--json"] => {
+                    self.cli_reads.set(self.cli_reads.get() + 1);
                     Ok(json!({"id": bot, "tasks": *self.tasks.borrow()}).to_string())
                 }
                 ["threads", "archive", _, ids @ .., "--json"] => {
@@ -2627,6 +2655,190 @@ mod tests {
             });
         }
         state
+    }
+
+    fn fake_api(replies: Vec<(&'static str, u16, String)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split(' ').nth(1).unwrap_or("");
+                let (status, body) = replies
+                    .iter()
+                    .find(|(at, ..)| *at == path)
+                    .map_or((404, "{}"), |(_, status, body)| (*status, body.as_str()));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    const LEAD: &str = "/api/bots/bot-lead?messages=0";
+    const LISTING: &str = "/api/bots?messages=0&threads=page";
+
+    #[test]
+    fn a_local_servers_api_leads_to_the_same_archiving_as_the_cli() {
+        let threads = ["t-settled", "t-archived", "t-deleted", "t-1"];
+        let mut tasks = threads.map(|t| task(&format!("conv-{t}")));
+        tasks[1]["busy"] = json!(true);
+        tasks[2]["archivedAt"] = json!(1);
+        let record = json!({"bot": {"id": "bot-lead", "name": "Lead Bot", "tasks": tasks}});
+        let listing = json!({"bots": [
+            {"id": "bot-lead", "name": "\u{feff} Lead Bot\u{a0}", "tasks": []},
+            {"id": "bot-other", "name": "Other", "tasks": []},
+        ]});
+        for bot_name in [
+            "bot-lead",
+            " bot-lead ",
+            "\u{feff}bot-lead",
+            " \u{feff}\tbot-lead\u{3000}\u{feff} ",
+            " lead bot",
+            "\u{feff}LEAD BOT\u{2028}",
+        ] {
+            let url = fake_api(vec![
+                (LEAD, 200, record.to_string()),
+                (LISTING, 200, listing.to_string()),
+            ]);
+            for (cli_reads, bot) in [
+                (1, FakeBot::new(tasks.clone())),
+                (0, FakeBot::behind_api(&tasks, url)),
+            ] {
+                let mut state = opened(&threads);
+                for c in &mut state.conversations {
+                    c.bot = bot_name.into();
+                }
+                bot.pass(&scratch("api"), &mut state);
+                assert_eq!(*bot.batches.borrow(), [1]);
+                assert_eq!(bot.archived(), ["conv-t-settled", "conv-t-deleted"]);
+                assert_eq!(conversations(&state), ["conv-t-archived", "conv-t-1"]);
+                assert_eq!(bot.cli_reads.get(), cli_reads);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bot_the_api_does_not_list_is_forgotten_but_an_unclear_answer_keeps_its_conversations() {
+        let bots = |bots: Value| (LISTING, 200, json!({ "bots": bots }).to_string());
+        let lead = json!({"id": "bot-lead", "name": "Lead"});
+        let twins = json!([{"id": "a", "name": "bot-lead"}, {"id": "b", "name": "Bot-Lead"}]);
+        let whole = json!({"bot": {"tasks": [task("conv-t-settled")]}}).to_string();
+        for (case, replies, kept) in [
+            ("deleted", vec![bots(json!([]))], 0),
+            ("no such route", vec![], 1),
+            ("listed without a record", vec![bots(json!([lead]))], 1),
+            ("two bots of that name", vec![bots(twins)], 1),
+            ("broken", vec![(LEAD, 500, "{}".into())], 1),
+            (
+                "cut off",
+                vec![(LEAD, 200, whole[..whole.len() - 2].into())],
+                1,
+            ),
+        ] {
+            let mut state = opened(&["t-settled"]);
+            let bot = FakeBot::behind_api(&[task("conv-t-settled")], fake_api(replies));
+            bot.pass(&scratch("api-unclear"), &mut state);
+            assert_eq!(state.conversations.len(), kept, "{case}");
+            assert!(bot.batches.borrow().is_empty(), "{case}");
+            assert_eq!(bot.cli_reads.get(), 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_bot_the_cli_refuses_to_read_keeps_its_conversations() {
+        let listing = json!({"bots": [{"id": "bot-lead", "name": "Lead"}]}).to_string();
+        let tasks = [task("conv-t-settled")];
+        for refused in ["", " \t", "\u{feff}", " \u{feff}\u{3000}", "-x"] {
+            for bot in [
+                FakeBot::new(tasks.clone()),
+                FakeBot::behind_api(&tasks, fake_api(vec![(LISTING, 200, listing.clone())])),
+            ] {
+                let mut state = opened(&["t-settled"]);
+                state.conversations[0].bot = refused.into();
+                bot.pass(&scratch("refused"), &mut state);
+                assert_eq!(conversations(&state), ["conv-t-settled"], "{refused:?}");
+                assert!(bot.batches.borrow().is_empty(), "{refused:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_local_owner_reads_the_api_because_others_see_different_bots() {
+        let lead = json!({"id": "bot-lead", "name": "Lead"});
+        let mut busy = task("conv-t-settled");
+        busy["busy"] = json!(true);
+        let local_views = [
+            ("Lead", json!([lead, {"id": "bot-hidden", "name": "Lead"}])),
+            ("Lead", json!([])),
+            ("bot-lead", json!([lead])),
+        ];
+        for session in [
+            json!({"kind": "session"}),
+            json!({"kind": "something-new"}),
+            json!({}),
+            Value::Null,
+        ] {
+            for (saved, bots) in &local_views {
+                let record = json!({"bot": {"tasks": [busy]}}).to_string();
+                let url = fake_api(vec![
+                    (LEAD, 200, record),
+                    (LISTING, 200, json!({ "bots": bots }).to_string()),
+                ]);
+                let mut state = opened(&["t-settled"]);
+                state.conversations[0].bot = (*saved).into();
+                let mut bot = FakeBot::new([task("conv-t-settled")]);
+                bot.whoami = Some(json!({"url": url, "session": session}));
+                bot.pass(&scratch("signed-in"), &mut state);
+                assert_eq!(bot.archived(), ["conv-t-settled"], "{session} {bots}");
+                assert!(state.conversations.is_empty(), "{session} {bots}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_next_line_character_is_part_of_the_name_as_in_the_cli() {
+        let lead = json!({"bot": {"tasks": [task("conv-t-settled")]}}).to_string();
+        for (saved, listed) in [
+            ("\u{85}bot-lead", "Lead"),
+            ("\u{85}lead", "Lead"),
+            ("lead", "Lead\u{85}"),
+        ] {
+            let listing = json!({"bots": [{"id": "bot-lead", "name": listed}]}).to_string();
+            let url = fake_api(vec![(LEAD, 200, lead.clone()), (LISTING, 200, listing)]);
+            let mut state = opened(&["t-settled"]);
+            state.conversations[0].bot = saved.into();
+            let bot = FakeBot::behind_api(&[task("conv-t-settled")], url);
+            bot.pass(&scratch("next-line"), &mut state);
+            assert!(bot.batches.borrow().is_empty(), "{saved:?} {listed:?}");
+            assert!(state.conversations.is_empty(), "{saved:?} {listed:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_remote_or_wants_a_sign_in_is_still_read_through_the_cli() {
+        for url in [
+            "https://bots.example".into(),
+            "http://127.0.0.1.example:8799".into(),
+            fake_api(vec![(LEAD, 401, "{}".into())]),
+            fake_api(vec![(LEAD, 403, "{}".into())]),
+        ] {
+            let mut state = opened(&["t-settled"]);
+            let bot = FakeBot::behind_api(&[task("conv-t-settled")], url);
+            bot.pass(&scratch("remote"), &mut state);
+            assert_eq!(bot.archived(), ["conv-t-settled"]);
+        }
     }
 
     #[test]
@@ -2712,7 +2924,7 @@ mod tests {
         let bot = FakeBot::new([task("conv-t-settled")]);
         bot.pass(&scratch("limits"), &mut state);
         let limits = bot.limits.borrow();
-        let [get, archive] = limits[..] else {
+        let [_, get, archive] = limits[..] else {
             panic!("{limits:?}")
         };
         assert!(get <= ARCHIVE_PASS);
