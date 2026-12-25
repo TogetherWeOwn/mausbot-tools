@@ -202,8 +202,9 @@ pub struct State {
     /// The pause came from a reminder or escalation, so the outbox gets the next try.
     #[serde(default)]
     pub outbox_first: bool,
+    /// The send ID and try of an auth alert that has no answer yet.
     #[serde(default)]
-    pub auth_alert_after_ms: i64,
+    pub auth_alert: Option<(String, Attempt)>,
     #[serde(default)]
     pub synced_ms: Option<i64>,
     #[serde(default)]
@@ -273,12 +274,6 @@ impl State {
         let wait = RETRY_MS << attempt.unanswered.min(4);
         attempt.unanswered += 1;
         attempt.retry_ms = now_ms + wait.min(RETRY_MAX_MS);
-        self.count_no_answer(send_id, now_ms);
-    }
-
-    /// Waits longer than a pause, so the alert does not take the first try after every one.
-    pub fn no_answer_to_auth_alert(&mut self, send_id: &str, now_ms: i64) {
-        self.auth_alert_after_ms = now_ms + 2 * RETRY_MS;
         self.count_no_answer(send_id, now_ms);
     }
 

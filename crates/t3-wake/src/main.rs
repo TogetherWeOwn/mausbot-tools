@@ -6,6 +6,7 @@ mod mcp;
 mod openmausbot;
 mod store;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -33,9 +34,28 @@ const HOUR_MS: i64 = 3_600_000;
 const FALLBACK_AFTER: u32 = 2;
 const RECONCILE_MAX_MS: i64 = 24 * HOUR_MS;
 const RECONCILE_MARGIN_MS: i64 = 120_000;
-/// How long one pass keeps starting sends. The rest waits for the next pass, so a busy queue holds
-/// up neither polling nor escalations.
 const SEND_PASS_MS: i64 = 60_000;
+
+/// One pass over the due messages. After a minute it starts no new send, so a busy queue holds up
+/// neither polling nor escalations. The first send always goes out: slow reads must not keep a
+/// message waiting forever.
+struct Pass {
+    started_ms: i64,
+    sent: Cell<bool>,
+}
+
+impl Pass {
+    fn start() -> Self {
+        Self {
+            started_ms: now_ms(),
+            sent: Cell::new(false),
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.sent.get() && now_ms() - self.started_ms >= SEND_PASS_MS
+    }
+}
 
 macro_rules! log {
     ($($arg:tt)*) => { println!("{} {}", format_iso(now_ms()), format_args!($($arg)*)) };
@@ -867,10 +887,9 @@ fn flush_outbox(
     // Keep every batch on disk, but only mark the one about to cross the send boundary. What this
     // pass does not reach stays ahead of newer wakes.
     state.outbox.splice(0..0, due.iter().flatten().cloned());
-    let started = now_ms();
+    let pass = Pass::start();
     for batch in due {
-        let now = now_ms();
-        if now < state.send_after_ms || now - started >= SEND_PASS_MS {
+        if now_ms() < state.send_after_ms || pass.over() {
             return;
         }
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
@@ -917,6 +936,14 @@ fn flush_outbox(
             }
             continue;
         }
+        let title = match attempt.target.conversation {
+            None if !config.dry_run => new_title(mcp, &first.thread_id),
+            _ => String::new(),
+        };
+        // The reads above can be slow.
+        if pass.over() {
+            return;
+        }
         for q in &mut state.outbox {
             if batch
                 .iter()
@@ -950,9 +977,10 @@ fn flush_outbox(
             state,
             &attempt.target,
             &first.thread_id,
-            || new_title(mcp, &first.thread_id),
+            || title,
             |task| send(&first.bot, task, &send_id, &text),
         );
+        pass.sent.set(true);
         match sent {
             Ok(conversation) => {
                 let sent_ms = now_ms();
@@ -1361,13 +1389,29 @@ fn alert_auth(
     };
     if config.dry_run
         || state.last_auth_alert_day.as_deref() == Some(&today)
-        || now_ms() < state.send_after_ms.max(state.auth_alert_after_ms)
+        || now_ms() < state.send_after_ms
+        || state
+            .auth_alert
+            .as_ref()
+            .is_some_and(|(_, attempt)| now_ms() < attempt.retry_ms)
     {
         return;
     }
     let id = decide::send_id(WakeKind::Approval, "t3-wake-auth", &today);
     let text = "[t3-wake] T3 rejected the t3-wake token (401). No wakes until it is reissued: t3 auth session issue --scope orchestration:read --subject mcp-client, then replace ~/.config/t3-wake/token.";
-    let target = Target::pick(state, bot, ALERT_THREAD, None, routes.fresh_for(bot));
+    let repeated = state
+        .auth_alert
+        .take()
+        .filter(|(sent_as, _)| *sent_as == id);
+    let mut attempt = repeated.map_or_else(
+        || {
+            let fresh = routes.fresh_for(bot);
+            Attempt::new(Target::pick(state, bot, ALERT_THREAD, None, fresh))
+        },
+        |(_, attempt)| attempt,
+    );
+    let target = attempt.target.clone();
+    let (current, bot) = (bot, &target.bot);
     let sent = deliver(
         state,
         &target,
@@ -1380,7 +1424,15 @@ fn alert_auth(
     {
         log!("auth alert bot={bot} not sent, will retry: {why}");
         state.failed_auth_alert = Some(bot.clone());
-        state.no_answer_to_auth_alert(&id, now_ms());
+        state.no_answer(&id, &mut attempt, now_ms());
+        state.auth_alert = Some((id, attempt));
+        return;
+    }
+    if let Err(why) = &sent
+        && bot != current
+    {
+        log!("auth alert bot={bot} not sent, trying bot={current} next: {why}");
+        state.count_today(now_ms()).send_failed += 1;
         return;
     }
     state.last_auth_alert_day = Some(today);
@@ -1416,8 +1468,15 @@ impl Recovery {
 
 fn acted(mcp: &Mcp, scans: &mut mcp::Activity, record: &WakeRecord) -> Result<bool, McpError> {
     let thread = mcp.thread_state(&record.thread_id)?;
-    // T3 settles a finished thread by itself. That says nothing about a message nobody received.
-    if thread.archived || (thread.settled && !record.undelivered) {
+    // T3 settles a finished thread by itself. That says nothing about a message nobody received:
+    // the wake, its reminder or its escalation. A stored attempt never got an answer, and a stored
+    // `Escalate` follows a refusal.
+    let unheard = record.undelivered
+        || record
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.attempt.is_some() || matches!(r.phase, Phase::Escalate(_)));
+    if thread.archived || (thread.settled && !unheard) {
         return Ok(true);
     }
     if let Some(request) = &record.request_id {
@@ -1463,16 +1522,22 @@ fn follow_up_on(
     let mut order: Vec<usize> = (0..state.wakes.len())
         .filter(|&index| wanted(&state.wakes[index]))
         .collect();
-    // The longest wait goes first. Otherwise a few repeats could take every try of an outage, and
-    // an escalation that was never tried would expire.
+    // The longest wait goes first. A repeat moves back with every try, so a few of them cannot take
+    // every try of an outage until an escalation that was never tried expires.
     order.sort_by_key(|&index| {
-        let recovery = state.wakes[index].recovery.as_ref();
-        recovery
-            .and_then(|r| r.attempt.as_ref())
-            .map_or(0, |a| a.retry_ms)
+        let w = &state.wakes[index];
+        match &w.recovery {
+            Some(r) => match &r.attempt {
+                Some(attempt) => attempt.retry_ms,
+                None if w.undelivered => w.sent_ms,
+                None => r.next_ms,
+            },
+            None => w.sent_ms + FOLLOWUP_MS,
+        }
     });
+    let pass = Pass::start();
     for index in order {
-        if now_ms() < state.send_after_ms || now_ms() - now >= SEND_PASS_MS {
+        if now_ms() < state.send_after_ms || pass.over() {
             return;
         }
         let w = &mut state.wakes[index];
@@ -1526,13 +1591,33 @@ fn follow_up_on(
                 }
             }
         }
+        // Reading the thread can be slow.
+        if phase.is_some() && pass.over() {
+            return;
+        }
         w.acted = Some(false);
-        if let Some(phase) = phase {
-            recover(config, routes, state, index, phase, bots, &send);
+        let mut step = phase;
+        while let Some(phase) = step {
+            if pass.over() {
+                return;
+            }
+            step = recover(
+                config,
+                routes,
+                state,
+                index,
+                phase,
+                bots,
+                |bot, task, id, text| {
+                    pass.sent.set(true);
+                    send(bot, task, id, text)
+                },
+            );
         }
     }
 }
 
+/// Sends one reminder or escalation. Returns the escalation that follows a refused reminder.
 fn recover(
     config: &Config,
     routes: &Routes,
@@ -1541,14 +1626,14 @@ fn recover(
     mut phase: Phase,
     bots: &Directory,
     send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
-) {
+) -> Option<Phase> {
     let w = state.wakes[index].clone();
     let mut r = w.recovery.expect("only tracked stops recover");
     if r.phase != phase {
         r.attempt = None;
     }
-    // A refused retry advances directly to escalation. A refused escalation is terminal.
-    loop {
+    let mut next = None;
+    'stage: {
         let repeated = r.attempt.take();
         let (bot, stage, conversation, reason) = match &phase {
             Phase::Waiting => (
@@ -1565,18 +1650,18 @@ fn recover(
                 let sent_to = repeated.as_ref().map(|a| a.target.bot.as_str());
                 let Some(bot) = sent_to.or_else(current) else {
                     phase = Phase::Unresolved(format!("{reason}, no distinct escalation bot"));
-                    break;
+                    break 'stage;
                 };
                 (bot, "escalation".to_owned(), None, reason.as_str())
             }
-            _ => break,
+            _ => break 'stage,
         };
         let mut attempt = repeated.clone().unwrap_or_else(|| {
             let fresh = routes.fresh_for(bot);
             Attempt::new(Target::pick(state, bot, &w.thread_id, conversation, fresh))
         });
         if repeated.is_none() && attempt.target.to == To::New && state.opening(bot, &w.thread_id) {
-            break;
+            break 'stage;
         }
         // A crash repeats the same stage ID. No recovery send creates another wake record.
         state.wakes[index].recovery = Some(Recovery {
@@ -1589,7 +1674,7 @@ fn recover(
                 "cannot save recovery thread={} bot={bot}: {why}",
                 w.thread_id
             );
-            return;
+            return None;
         }
         let id = format!("{}-{stage}", w.send_id);
         let run = w
@@ -1619,7 +1704,6 @@ fn recover(
                     (attempt.retry_ms - now) / 1_000
                 );
                 r.attempt = Some(attempt);
-                break;
             }
             Ok(_) => {
                 log!(
@@ -1633,7 +1717,6 @@ fn recover(
                 } else {
                     phase = Phase::Escalated(bot.into());
                 }
-                break;
             }
             Err(why) => {
                 log!(
@@ -1641,11 +1724,12 @@ fn recover(
                     w.thread_id
                 );
                 state.count_today(now_ms()).send_failed += 1;
+                // A refused reminder leads to the escalation. A refused escalation is final.
                 if phase == Phase::Waiting {
                     phase = Phase::Escalate("retry delivery failed".into());
+                    next = Some(phase.clone());
                 } else {
                     phase = Phase::Unresolved(format!("escalation to {bot} failed"));
-                    break;
                 }
             }
         }
@@ -1659,6 +1743,7 @@ fn recover(
     }
     r.phase = phase;
     state.wakes[index].recovery = Some(r);
+    next
 }
 
 const ARCHIVE_EVERY_MS: i64 = 10 * 60_000;
@@ -2713,10 +2798,7 @@ mod tests {
             match value {
                 Value::Object(fields) => {
                     for (name, value) in fields {
-                        if matches!(
-                            name.as_str(),
-                            "retry_ms" | "send_after_ms" | "auth_alert_after_ms"
-                        ) {
+                        if matches!(name.as_str(), "retry_ms" | "send_after_ms") {
                             *value = json!(0);
                         }
                         end_waits(value);

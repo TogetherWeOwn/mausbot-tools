@@ -58,7 +58,7 @@ The ignore list defaults to empty. Without `escalation`, an allow-listed driver 
 
 ## Recovery
 
-After a failed wake or a cap notice, t3-wake checks the thread after 30 minutes. If nothing changed it sends a reminder to the same bot, waits another 30 minutes, and may send one last reminder. After a third unchanged check it alerts `escalation` once. A newer run, an archived thread or an answer to the original request stops recovery. So does a settled thread, unless the wake itself was refused: T3 settles finished threads by itself, so nobody would hear of that stop. A read error defers the check. No thread messages, model changes or effort changes are made.
+After a failed wake or a cap notice, t3-wake checks the thread after 30 minutes. If nothing changed it sends a reminder to the same bot, waits another 30 minutes, and may send one last reminder. After a third unchanged check it alerts `escalation` once. A newer run, an archived thread or an answer to the original request stops recovery. So does a settled thread, unless the wake, a reminder or an escalation was refused or got no answer: T3 settles finished threads by itself, so that says nothing about a message nobody received. A read error defers the check. No thread messages, model changes or effort changes are made.
 
 With `escalation` set, t3-wake checks `openmausbot status --json` when needed. A paused, failed or missing destination or a refused send goes straight to escalation. A send without an answer is repeated instead (see [When OpenMausBot does not answer](#when-openmausbot-does-not-answer)). The alert reports the problem without forwarding the original message or driver conversation. Use a CLI session that can see paused bots. When status cannot be read, delivery still uses the send result.
 
@@ -68,9 +68,10 @@ Inspect `wakes[].recovery.phase` in the private state file for `Unresolved`. A m
 
 A wake, reminder, escalation or auth alert without an answer is sent again until it gets one. The bot, conversation, send ID and text stay the same, so OpenMausBot returns the conversation from the first try and a message that did arrive is not delivered twice. No answer means that the server could not be reached, that it was restarting, or that the `openmausbot` command was cut off after 60 seconds, was killed or could not start.
 
-- A message is tried again after 1, 2, 4 and 8 minutes, then every 10. The auth alert is tried every two minutes or so.
+- A message is tried again after 1, 2, 4 and 8 minutes, then every 10.
+- If the route of the auth alert changes, a repeat still goes to the first bot. Only when that bot refuses it does the new one get it.
 - After three different messages in a row without an answer, all messages wait a minute. Until something is answered, each further try without an answer starts another minute. One message that never gets an answer does not hold up the others. Polling goes on.
-- Reminders and escalations go out before waiting wakes. If one of them caused the pause, a waiting wake gets the next try. A pass starts no new send after a minute, so a long queue holds up neither polling nor an escalation.
+- Reminders and escalations go out before waiting wakes, the one due the longest first. If one of them caused the pause, a waiting wake gets the next try. Follow-ups and waiting wakes each get a minute per pass. After it no new send starts, so a long queue holds up neither polling nor an escalation. The first send always goes out, even when reading T3 took longer than that.
 - Waiting messages are kept in `state.json`, so a restart does not lose them.
 - Before each repeat t3-wake reads the thread and drops the message if there is a newer run, the thread is archived, or the request was answered. A settled thread alone does not count, because T3 settles finished threads by itself and nobody may have received the message. If T3 cannot be read, a first send goes out anyway. A bundle has one text, so it is repeated whole while any of its stops stands.
 - While an unanswered message may have opened the conversation for its bot and thread, later wakes for that pair wait for it.
