@@ -53,6 +53,11 @@ pub fn unanswered(error: &str) -> bool {
         || (exit_code(error) == Some("5") && !status.contains(NOT_ALLOWED))
 }
 
+/// The server refused the send, so it is up.
+pub fn answered(error: &str) -> bool {
+    refused(error) && !unanswered(error)
+}
+
 /// With `--json`, `openmausbot` prints its errors to stdout.
 fn reason(stdout: &str) -> Option<&'static str> {
     let reply: serde_json::Value = serde_json::from_str(stdout).ok()?;
@@ -143,6 +148,7 @@ mod tests {
             "cannot run openmausbot: No such file or directory (os error 2)",
         ] {
             assert!(unanswered(unanswered_error), "{unanswered_error}");
+            assert!(!answered(unanswered_error), "{unanswered_error}");
         }
         for answer in [
             "openmausbot exited exit status: 5: not allowed (to=new)",

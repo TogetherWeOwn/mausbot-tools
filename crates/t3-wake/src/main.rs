@@ -33,6 +33,9 @@ const HOUR_MS: i64 = 3_600_000;
 const FALLBACK_AFTER: u32 = 2;
 const RECONCILE_MAX_MS: i64 = 24 * HOUR_MS;
 const RECONCILE_MARGIN_MS: i64 = 120_000;
+/// How long one pass keeps starting sends. The rest waits for the next pass, so a busy queue holds
+/// up neither polling nor escalations.
+const SEND_PASS_MS: i64 = 60_000;
 
 macro_rules! log {
     ($($arg:tt)*) => { println!("{} {}", format_iso(now_ms()), format_args!($($arg)*)) };
@@ -797,14 +800,23 @@ fn add_facts(
     true
 }
 
+/// Sends what is due, reminders and escalations first. When one of those caused a pause, the outbox
+/// gets the next try, so neither keeps the other from finding out that the server is back.
 fn send_due(
     config: &Config,
     mcp: &Mcp,
     routes: &Routes,
     state: &mut State,
-    _bots: &Directory,
-    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+    bots: &Directory,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String> + Copy,
 ) {
+    if now_ms() < state.send_after_ms {
+        return;
+    }
+    if !std::mem::take(&mut state.outbox_first) {
+        let recovering = |w: &WakeRecord| w.recovery.is_some();
+        follow_up_on(config, mcp, routes, state, bots, send, recovering);
+    }
     flush_outbox(config, mcp, routes, state, send);
 }
 
@@ -852,9 +864,15 @@ fn flush_outbox(
         }
     }
     let due = state.take_due(now_ms(), routes);
-    // Keep every batch on disk, but only mark the one about to cross the send boundary.
-    state.outbox.extend(due.iter().flatten().cloned());
+    // Keep every batch on disk, but only mark the one about to cross the send boundary. What this
+    // pass does not reach stays ahead of newer wakes.
+    state.outbox.splice(0..0, due.iter().flatten().cloned());
+    let started = now_ms();
     for batch in due {
+        let now = now_ms();
+        if now < state.send_after_ms || now - started >= SEND_PASS_MS {
+            return;
+        }
         let send_id = batch[0].sent_as.clone().unwrap_or_else(|| {
             let ids: Vec<&str> = batch.iter().map(|q| q.wake.send_id.as_str()).collect();
             match ids.as_slice() {
@@ -863,6 +881,13 @@ fn flush_outbox(
             }
         });
         let first = &batch[0].wake;
+        // An earlier send of this pass may have opened the conversation.
+        if batch[0].sent_as.is_none()
+            && first.conversation.is_none()
+            && state.opening(&first.bot, &first.thread_id)
+        {
+            continue;
+        }
         let mut attempt = batch[0].attempt.clone().unwrap_or_else(|| {
             let fresh = first.conversation.is_none() && routes.fresh_for(&first.bot);
             Attempt::new(Target::pick(
@@ -952,7 +977,7 @@ fn flush_outbox(
             }
             Err(why) if cli::unanswered(&why) => {
                 let now = now_ms();
-                state.no_answer(&mut attempt, now);
+                state.no_answer(&send_id, &mut attempt, now);
                 log!(
                     "send bot={} wakes={} failed: {why}, retry in {}s",
                     first.bot,
@@ -964,8 +989,6 @@ fn flush_outbox(
                     queued.attempt = Some(attempt.clone());
                     state.queue(queued);
                 }
-                // The other batches are still in the outbox, unmarked.
-                return;
             }
             Err(why) => {
                 log!("send bot={} wakes={} failed: {why}", first.bot, batch.len());
@@ -1291,6 +1314,9 @@ fn deliver(
         Some(id) => send(Task::Existing(id)),
         None => send(Task::New { title: &title() }),
     };
+    if sent.is_ok() || sent.as_ref().is_err_and(|why| cli::answered(why)) {
+        state.unanswered.clear();
+    }
     let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
     if target.to != To::Driver {
         state.remember_conversation(Conversation {
@@ -1335,7 +1361,7 @@ fn alert_auth(
     };
     if config.dry_run
         || state.last_auth_alert_day.as_deref() == Some(&today)
-        || now_ms() < state.send_after_ms
+        || now_ms() < state.send_after_ms.max(state.auth_alert_after_ms)
     {
         return;
     }
@@ -1354,7 +1380,7 @@ fn alert_auth(
     {
         log!("auth alert bot={bot} not sent, will retry: {why}");
         state.failed_auth_alert = Some(bot.clone());
-        state.pause_sends(now_ms());
+        state.no_answer_to_auth_alert(&id, now_ms());
         return;
     }
     state.last_auth_alert_day = Some(today);
@@ -1390,7 +1416,8 @@ impl Recovery {
 
 fn acted(mcp: &Mcp, scans: &mut mcp::Activity, record: &WakeRecord) -> Result<bool, McpError> {
     let thread = mcp.thread_state(&record.thread_id)?;
-    if thread.archived || thread.settled {
+    // T3 settles a finished thread by itself. That says nothing about a message nobody received.
+    if thread.archived || (thread.settled && !record.undelivered) {
         return Ok(true);
     }
     if let Some(request) = &record.request_id {
@@ -1417,12 +1444,35 @@ fn follow_up(
     bots: &Directory,
     send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
 ) {
+    follow_up_on(config, mcp, routes, state, bots, send, |_| true);
+}
+
+fn follow_up_on(
+    config: &Config,
+    mcp: &Mcp,
+    routes: &Routes,
+    state: &mut State,
+    bots: &Directory,
+    send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+    wanted: impl Fn(&WakeRecord) -> bool,
+) {
     if config.dry_run {
         return;
     }
     let now = now_ms();
-    for index in 0..state.wakes.len() {
-        if now_ms() < state.send_after_ms {
+    let mut order: Vec<usize> = (0..state.wakes.len())
+        .filter(|&index| wanted(&state.wakes[index]))
+        .collect();
+    // The longest wait goes first. Otherwise a few repeats could take every try of an outage, and
+    // an escalation that was never tried would expire.
+    order.sort_by_key(|&index| {
+        let recovery = state.wakes[index].recovery.as_ref();
+        recovery
+            .and_then(|r| r.attempt.as_ref())
+            .map_or(0, |a| a.retry_ms)
+    });
+    for index in order {
+        if now_ms() < state.send_after_ms || now_ms() - now >= SEND_PASS_MS {
             return;
         }
         let w = &mut state.wakes[index];
@@ -1561,7 +1611,8 @@ fn recover(
         match sent {
             Err(why) if cli::unanswered(&why) => {
                 let now = now_ms();
-                state.no_answer(&mut attempt, now);
+                state.no_answer(&id, &mut attempt, now);
+                state.outbox_first = now < state.send_after_ms;
                 log!(
                     "recovery failed thread={} bot={bot} stage={stage}: {why}, retry in {}s",
                     w.thread_id,
