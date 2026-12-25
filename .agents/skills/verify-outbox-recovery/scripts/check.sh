@@ -15,5 +15,7 @@ export T3_WAKE_SOURCE="$PWD/crates/t3-wake/src/main.rs"
 export T3_WAKE_CONFIG_DIR="$work" T3_WAKE_STATE_DIR="$work"
 
 cargo test --offline --quiet --manifest-path "$work/Cargo.toml" --target-dir "$work/target" \
-  -p t3-wake --bin t3-wake -- --exact outbox_recovery --nocapture > "$work/test.log"
-grep -F 'test result: ok. 1 passed;' "$work/test.log"
+  -p t3-wake --bin t3-wake -- \
+  outbox_recovery opening_and_restart_conservation feed_cursor_gap_replay recovery_checkpoint_and_restart \
+  --exact --nocapture > "$work/test.log"
+grep -F 'test result: ok. 4 passed;' "$work/test.log"
