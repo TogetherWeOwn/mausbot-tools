@@ -12,6 +12,54 @@ pub const FOLLOWUP_MS: i64 = 30 * 60_000;
 const KEEP_MS: i64 = 8 * 86_400_000;
 const REUSE_MS: i64 = KEEP_MS;
 pub const ALERT_THREAD: &str = "t3-wake";
+const RETRY_MS: i64 = 60_000;
+const RETRY_MAX_MS: i64 = 10 * 60_000;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum To {
+    Fresh,
+    Driver,
+    Saved,
+    New,
+}
+
+impl To {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            To::Fresh => "fresh",
+            To::Driver => "driver",
+            To::Saved => "saved",
+            To::New => "new",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Target {
+    pub bot: String,
+    pub to: To,
+    pub conversation: Option<String>,
+}
+
+/// A send that may have reached the server. Every repeat keeps its target, send ID and text, so
+/// the server returns the first conversation instead of opening a second one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attempt {
+    pub target: Target,
+    pub unanswered: u32,
+    pub retry_ms: i64,
+}
+
+impl Attempt {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            unanswered: 0,
+            retry_ms: 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WakeRecord {
@@ -40,6 +88,9 @@ pub struct Recovery {
     pub retries: u8,
     pub next_ms: i64,
     pub phase: Phase,
+    /// The reminder or escalation of this phase that has no answer yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Attempt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +137,8 @@ pub struct Queued {
     pub attempts: u32,
     #[serde(default)]
     pub sent_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Attempt>,
 }
 
 impl Queued {
@@ -138,6 +191,9 @@ pub struct State {
     pub watches: BTreeMap<String, Watch>,
     #[serde(default)]
     pub outbox: Vec<Queued>,
+    /// No message goes out before this. Set by a send without an answer.
+    #[serde(default)]
+    pub send_after_ms: i64,
     #[serde(default)]
     pub synced_ms: Option<i64>,
     #[serde(default)]
@@ -202,10 +258,60 @@ impl State {
         self.outbox.push(queued);
     }
 
+    /// Each repeat of one message waits longer. The other messages wait a minute, so an outage
+    /// neither blocks polling nor starts a process every few seconds.
+    pub fn no_answer(&mut self, attempt: &mut Attempt, now_ms: i64) {
+        let wait = RETRY_MS << attempt.unanswered.min(4);
+        attempt.unanswered += 1;
+        attempt.retry_ms = now_ms + wait.min(RETRY_MAX_MS);
+        self.pause_sends(now_ms);
+    }
+
+    pub fn pause_sends(&mut self, now_ms: i64) {
+        self.send_after_ms = now_ms + RETRY_MS;
+        self.count_today(now_ms).send_failed += 1;
+    }
+
+    /// Whether an unanswered send may have opened this bot's conversation for the thread. Its ID is
+    /// unknown until the repeat, so another message would open a second one.
+    pub fn opening(&self, bot: &str, thread_id: &str) -> bool {
+        let queued = self
+            .outbox
+            .iter()
+            .map(|q| (&q.wake.thread_id, q.attempt.as_ref()));
+        let recovering = self.wakes.iter().map(|w| {
+            let attempt = w.recovery.as_ref().and_then(|r| r.attempt.as_ref());
+            (&w.thread_id, attempt)
+        });
+        queued.chain(recovering).any(|(thread, attempt)| {
+            thread == thread_id
+                && attempt.is_some_and(|a| a.target.to == To::New && a.target.bot == bot)
+        })
+    }
+
+    /// `None` while the message waits for another one to learn their conversation.
+    fn due_ms(&self, queued: &Queued) -> Option<i64> {
+        let wake = &queued.wake;
+        if queued.sent_as.is_some() {
+            Some(queued.attempt.as_ref().map_or(0, |a| a.retry_ms))
+        } else if wake.conversation.is_none() && self.opening(&wake.bot, &wake.thread_id) {
+            None
+        } else if queued.urgent() {
+            Some(0)
+        } else {
+            Some(queued.event_ms + BUNDLE_MS)
+        }
+    }
+
     pub fn take_due(&mut self, now_ms: i64, routes: &Routes) -> Vec<Vec<Queued>> {
-        let mut batches: Vec<Vec<Queued>> = Vec::new();
-        for queued in std::mem::take(&mut self.outbox) {
-            match batches.iter_mut().find(|batch| {
+        let due: Vec<bool> = self
+            .outbox
+            .iter()
+            .map(|q| self.due_ms(q).is_some_and(|ms| ms <= now_ms))
+            .collect();
+        let mut batches: Vec<(bool, Vec<Queued>)> = Vec::new();
+        for (queued, due) in std::mem::take(&mut self.outbox).into_iter().zip(due) {
+            match batches.iter_mut().find(|(_, batch)| {
                 if queued.sent_as.is_some() {
                     return batch[0].sent_as == queued.sent_as;
                 }
@@ -215,37 +321,30 @@ impl State {
                         == (queued.wake.kind == WakeKind::Approval)
                     && batch[0].destination() == queued.destination()
             }) {
-                Some(batch) => batch.push(queued),
-                None => batches.push(vec![queued]),
+                Some((any_due, batch)) => {
+                    *any_due |= due;
+                    batch.push(queued);
+                }
+                None => batches.push((due, vec![queued])),
             }
         }
-        let mut due = Vec::new();
-        for mut batch in batches {
+        let mut ready = Vec::new();
+        for (due, mut batch) in batches {
             batch.sort_by_key(|q| q.event_ms);
-            if batch[0].sent_as.is_some() {
-                due.push(batch);
-            } else if batch.iter().any(Queued::urgent) || now_ms - batch[0].event_ms >= BUNDLE_MS {
+            if due {
                 let rest = batch.split_off(batch.len().min(BUNDLE_MAX));
                 self.outbox.extend(rest);
-                due.push(batch);
+                ready.push(batch);
             } else {
                 self.outbox.extend(batch);
             }
         }
-        due
+        ready
     }
 
     pub fn next_due_in(&self, now_ms: i64) -> Option<i64> {
-        self.outbox
-            .iter()
-            .map(|q| {
-                if q.urgent() {
-                    0
-                } else {
-                    (q.event_ms + BUNDLE_MS - now_ms).max(0)
-                }
-            })
-            .min()
+        let first = self.outbox.iter().filter_map(|q| self.due_ms(q)).min()?;
+        Some((first.max(self.send_after_ms) - now_ms).max(0))
     }
 
     pub fn add_wake(&mut self, record: WakeRecord) {
@@ -680,6 +779,7 @@ mod tests {
             notice: false,
             attempts: 0,
             sent_as: None,
+            attempt: None,
         }
     }
 

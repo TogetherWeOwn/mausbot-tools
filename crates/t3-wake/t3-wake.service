@@ -8,6 +8,8 @@ StartLimitBurst=10
 Type=simple
 ExecStart=%h/.local/bin/t3-wake
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Without a named server, openmausbot gives each port it tries only 2 seconds to answer.
+Environment=OMB_PORT=8799
 Restart=always
 RestartSec=10
 Nice=10

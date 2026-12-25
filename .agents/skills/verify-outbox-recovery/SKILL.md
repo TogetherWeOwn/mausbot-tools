@@ -16,7 +16,7 @@ Use Bash, [Rust 1.98.1](../../../rust-toolchain.toml) and the cached dependencie
 .agents/skills/verify-outbox-recovery/scripts/check.sh
 ```
 
-The [runner](scripts/check.sh) builds a temporary test crate under `target/` with frozen dependencies.
+The [runner](scripts/check.sh) builds a temporary test crate under `target/` offline, with the locked dependency versions.
 The [checker](scripts/check.rs) includes the working tree's Rust source so it can call the real flush and reload its files.
 Only the sender is simulated. The check needs no host, bot or credentials.
 
@@ -24,13 +24,13 @@ Only the sender is simulated. The check needs no host, bot or credentials.
 
 The checker enumerates every ordered queue of one to four questions on distinct threads for one driver bot.
 Each question targets one of four conversations. Each starts with a unique ID and zero attempts.
-For each send in one flush, the checker tries every sequence of successes and timeouts on earlier sends.
+For each send, the checker tries every sequence of successes and timeouts on earlier sends. A timeout ends a flush, so the checker flushes again until every batch was tried once.
 It reads the file on entry to the sender, before the sender returns. Each queued message must have the send ID used for its conversation if a send has started. Later batches must still have no send ID so they can use updated routes after a restart.
 
 There are 340 queues. A queue with `k` distinct conversations has `2^k - 1` possible send boundaries across all earlier outcomes.
 A pass requires zero violations across all 1,948 cases. It proves ID conservation and attempt marking only within those bounds.
 Assume one writer, successful atomic saves, a cursor past the batch and no feed replay.
-The check excludes power loss, other crash points, later flushes, routing and actual delivery.
+The check excludes power loss, other crash points, repeats of a timed-out send, routing and actual delivery.
 
 Before the fix, 804 cases lost a pending question. The shortest trace queued questions for `a` and `b`.
 The advanced cursor and the first batch were saved together, leaving the question for `b` off disk.

@@ -24,6 +24,7 @@ fn questions(destinations: &[&str]) -> State {
             notice: false,
             attempts: 0,
             sent_as: None,
+            attempt: None,
         });
     }
     state
@@ -94,7 +95,13 @@ fn snapshot(
     };
     let mut routes = Routes::default();
     routes.bots.insert("driver".into(), "bot-driver".into());
-    flush_outbox(config, mcp, &routes, &mut state, send);
+    // A timeout ends the flush. The next one starts after the pause, with the other messages.
+    while index.get() < batches {
+        let sent = index.get();
+        state.send_after_ms = 0;
+        flush_outbox(config, mcp, &routes, &mut state, send);
+        assert!(index.get() > sent, "the flush sent nothing");
+    }
     assert_eq!(index.get(), batches, "check the grouping assumption");
     at_send.into_inner().expect("expected send did not happen")
 }

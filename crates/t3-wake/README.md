@@ -60,9 +60,23 @@ The ignore list defaults to empty. Without `escalation`, an allow-listed driver 
 
 After a failed wake or a cap notice, t3-wake checks the thread after 30 minutes. If nothing changed it sends a reminder to the same bot, waits another 30 minutes, and may send one last reminder. After a third unchanged check it alerts `escalation` once. A newer run, settlement, archive or resolution of the original request stops recovery. A read error defers the check. No thread messages, model changes or effort changes are made.
 
-With `escalation` set, t3-wake checks `openmausbot status --json` when needed. A paused, failed or missing destination or a send error goes straight to escalation. The alert reports the problem without forwarding the original message or driver conversation. Use a CLI session that can see paused bots. When status cannot be read, delivery still uses the send result.
+With `escalation` set, t3-wake checks `openmausbot status --json` when needed. A paused, failed or missing destination or a refused send goes straight to escalation. A send without an answer is repeated instead (see [When OpenMausBot does not answer](#when-openmausbot-does-not-answer)). The alert reports the problem without forwarding the original message or driver conversation. Use a CLI session that can see paused bots. When status cannot be read, delivery still uses the send result.
 
-Inspect `wakes[].recovery.phase` in the private state file for `Unresolved`. A missing, identical or failing escalation destination, or a check more than four hours overdue, needs manual attention. Unresolved entries survive normal history cleanup. They never start another retry cycle. Old wake records without recovery state stay historical.
+Inspect `wakes[].recovery.phase` in the private state file for `Unresolved`. A missing, identical or refusing escalation destination, or a check more than four hours overdue, needs manual attention. Unresolved entries survive normal history cleanup. They never start another retry cycle, and neither do the ones an earlier version left after an outage. Old wake records without recovery state stay historical.
+
+## When OpenMausBot does not answer
+
+A wake, reminder, escalation or auth alert without an answer is sent again until it gets one. The bot, conversation, send ID and text stay the same, so OpenMausBot returns the conversation from the first try and a message that did arrive is not delivered twice. No answer means that the server could not be reached, that it was restarting, or that the `openmausbot` command was cut off after 60 seconds, was killed or could not start.
+
+- A message is tried again after 1, 2, 4 and 8 minutes, then every 10. The auth alert is tried every minute or so.
+- After a send without an answer, all other messages wait a minute. Polling goes on.
+- Waiting messages are kept in `state.json`, so a restart does not lose them.
+- Before each repeat t3-wake reads the thread and drops the message if there is a newer run, the thread is settled or archived, or the request was answered. If T3 cannot be read, a first send goes out anyway. A bundle has one text, so it is repeated whole while any of its stops stands.
+- While an unanswered message may have opened the conversation for its bot and thread, later wakes for that pair wait for it.
+
+If the bot already acted on a message whose answer was lost, the repeat is dropped and t3-wake never learns that conversation's ID. The next wake for that thread then opens another conversation.
+
+Every other error is an answer, such as "not allowed", a paused bot or an unknown one, and goes to escalation. `openmausbot` exits with 5 for both an unreachable server and "not allowed", so t3-wake tells them apart by the printed error. The log shows the reason, for example `failed: openmausbot exited exit status: 5: cannot reach OpenMausBot (to=new), retry in 60s`. It is a phrase from a fixed list, because the full error could quote the message or a token. An error that is not on the list shows only its exit status.
 
 ## What a wake says
 
@@ -131,7 +145,7 @@ If the thread is used again later, its next wake opens a new conversation. A mes
 
 - `~/.config/t3-wake/token`: a read-only T3 session token. Issue it with `t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 30d --label t3-wake --token-only`. The `mcp-client` subject is required: T3's MCP endpoint rejects the default one.
 - `~/.config/t3-wake/routes.json`: see `routes.example.json`. Reloaded every tick.
-- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, wakes waiting to be bundled, stops held by the hourly cap, the watched pull requests being observed, and the conversations t3-wake opened and has not archived yet. `heartbeat` holds the time of the last tick in epoch ms.
+- `~/.local/state/t3-wake/state.json`: cursors, the last 8 days of wakes, wakes waiting to be bundled or sent again, stops held by the hourly cap, the watched pull requests being observed, and the conversations t3-wake opened and has not archived yet. `heartbeat` holds the time of the last tick in epoch ms.
 
 ## Daily line
 
@@ -144,5 +158,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 install -m 755 target/x86_64-unknown-linux-musl/release/t3-wake ~/.local/bin/
 cp crates/t3-wake/t3-wake.service ~/.config/systemd/user/ && systemctl --user enable --now t3-wake
 ```
+
+The service names the server with `OMB_PORT=8799`. Without a name, `openmausbot` looks for one and gives each port only 2 seconds to answer, which a busy server can miss. For another server, set `OMB_PORT` or `OPENMAUSBOT_URL` with `systemctl --user edit t3-wake`.
 
 Flags: `--once` (one tick, then exit), `--dry-run` (decide and log, send and archive nothing). Off switch: `systemctl --user disable --now t3-wake`.
