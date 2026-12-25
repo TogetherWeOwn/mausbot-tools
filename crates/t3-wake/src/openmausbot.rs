@@ -311,6 +311,7 @@ impl Directory {
         let status = serde_json::from_str(
             r#"{"bots":[
             {"id":"bot-default","name":"lead","state":"idle"},
+            {"id":"bot-lead","name":"builder","state":"idle"},
             {"id":"bot-alert","name":"alert","state":"idle"},
             {"id":"bot-paused","name":"paused","state":"paused"}
         ]}"#,
