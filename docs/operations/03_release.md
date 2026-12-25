@@ -16,11 +16,11 @@ Agents may start a release themselves (a manual `nightly`, `stable` or `preview`
 
 ## How a version is decided
 
-The version comes from the tag and is stamped into the build in memory. Nothing is committed before the release. After a stable release, the `finalize` job commits `chore(release): prepare vX.Y.Z` to `main` as the Release App, retrying a rebase up to five times, because `main` moves while the job runs.
+The version comes from the tag and is stamped into the build in memory. Nothing is committed before the release. After a stable release, the `finalize` job pushes the version to the branch `release/record-<tag>` and opens the pull request `chore(release): prepare <tag>`. `main` records the version once that pull request merges.
 
 ## One-time setup
 
-1. Create a GitHub App with contents write on this repository. Store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
+1. Keep **Allow GitHub Actions to create and approve pull requests** on under **Settings > Actions > General**. `finalize` opens the version pull request with the workflow's own token, so it needs no app or key.
 2. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
 ## Cutting a stable release
@@ -28,9 +28,22 @@ The version comes from the tag and is stamped into the build in memory. Nothing 
 1. Confirm the latest nightly is healthy.
 2. Run the workflow with channel `stable` (or push the tag).
 3. Watch `release` and `finalize`.
+4. Merge the version pull request.
+
+## Merging the version pull request
+
+Open the pull request that `finalize` prints.
+
+1. Select **Approve workflows to run**. GitHub holds CI because a workflow opened the pull request. You need write access.
+2. Wait for `Check` to pass.
+3. Review and merge the pull request like any other change. If `main` already records a later stable release, close it instead.
+
+GitHub fails the held runs after 30 days. To start new ones, close and reopen the pull request.
 
 ## Recovering
 
 - A failed publisher is never cancelled by a newer run. Fix the cause and re-run the failed jobs.
 - A release stuck as a draft holds no tag. Delete it and start again.
-- If the finalize push fails five times, make the version bump by hand with `node .github/scripts/set-release-version.cjs X.Y.Z`.
+- If `finalize` fails, re-run the failed jobs. The release is already public, and the new run picks up any branch or pull request that the failed run made.
+- If `finalize` says that the branch holds other changes, delete or rename that branch, then re-run the failed jobs.
+- If GitHub no longer lets you re-run the job, run `node .github/scripts/set-release-version.cjs X.Y.Z` on a new branch and open a pull request. The Discord announcement waits for `finalize`, so post it by hand.

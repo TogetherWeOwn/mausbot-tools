@@ -98,6 +98,12 @@ test("every job that checks out code does not keep the token unless it pushes", 
   }
 });
 
+test("no workflow pushes to main, where changes land through reviewed pull requests", () => {
+  for (const { file, text } of workflows) {
+    assert.doesNotMatch(text, /git push[^\n]*\bmain\b/, `${file} pushes to main`);
+  }
+});
+
 test("rust-toolchain.toml alone picks the Rust toolchain", () => {
   const own = [...workflows, ...actions]
     .filter(({ text }) => /dtolnay\/rust-toolchain|^\s*toolchain:/m.test(text))
