@@ -38,7 +38,7 @@ The check now passes because every due batch is included before the first send.
 
 ## Check for drift
 
-Last checked against `aca496947f5842b038dd72446fd4d053a836dab7`. Compare the working tree with this commit.
+Last checked against `26e8082c31006a015879fb8ac81fc049850de11c`. Compare the working tree with this commit.
 
 - In [main.rs](../../../crates/t3-wake/src/main.rs), check `flush_outbox` and `deliver`. Confirm that `drain` and `run` still advance the cursor before flushing. The checker supplies that starting state.
 - In [store.rs](../../../crates/t3-wake/src/store.rs), check `State::queue`, `take_due`, `add_wake`, `save`, `load` and `write_atomic`.
