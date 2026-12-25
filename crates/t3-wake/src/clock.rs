@@ -1,9 +1,23 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    #[cfg(test)]
+    let now = now + SKIPPED_MS.get();
+    now
+}
+
+#[cfg(test)]
+thread_local! {
+    static SKIPPED_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Moves this test's clock forward without waiting.
+#[cfg(test)]
+pub fn skip_ms(ms: i64) {
+    SKIPPED_MS.set(SKIPPED_MS.get() + ms);
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
