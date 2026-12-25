@@ -24,7 +24,7 @@ Only the sender is simulated. The check needs no host, bot or credentials.
 
 The checker enumerates every ordered queue of one to four questions on distinct threads for one driver bot.
 Each question targets one of four conversations. Each starts with a unique ID and zero attempts.
-For each send, the checker tries every sequence of successes and timeouts on earlier sends. A timeout ends a flush, so the checker flushes again until every batch was tried once.
+For each send, the checker tries every sequence of successes and timeouts on earlier sends. Three timeouts in a row end a flush, so the checker flushes again until every batch was tried once.
 It reads the file on entry to the sender, before the sender returns. Each queued message must have the send ID used for its conversation if a send has started. Later batches must still have no send ID so they can use updated routes after a restart.
 
 There are 340 queues. A queue with `k` distinct conversations has `2^k - 1` possible send boundaries across all earlier outcomes.
@@ -46,7 +46,7 @@ Last checked against `26e8082c31006a015879fb8ac81fc049850de11c`. Compare the wor
 If grouping or cursor assumptions fail, trace the new ordering first. For an ID mismatch, follow the printed queue and earlier replies through the save.
 Report a reachable loss. If the contract changed intentionally, update the inputs or property with the reason and rerun.
 
-To check sensitivity in a disposable copy, remove `state.outbox.extend(due.iter().flatten().cloned());` before the save in `flush_outbox`.
+To check sensitivity in a disposable copy, remove `state.outbox.splice(0..0, due.iter().flatten().cloned());` before the save in `flush_outbox`.
 The checker must then lose even a single question. Drop that edit and confirm the original result returns.
 Move the sync commit forward only after verifying the correspondence and rerunning on that revision.
 Use `/maintain-formal-verification-skill` for changes that skipped this check.

@@ -14,6 +14,8 @@ const REUSE_MS: i64 = KEEP_MS;
 pub const ALERT_THREAD: &str = "t3-wake";
 const RETRY_MS: i64 = 60_000;
 const RETRY_MAX_MS: i64 = 10 * 60_000;
+/// One dead message or a few slow answers say little about the server. This many do.
+const PAUSE_AFTER: usize = 3;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -191,9 +193,18 @@ pub struct State {
     pub watches: BTreeMap<String, Watch>,
     #[serde(default)]
     pub outbox: Vec<Queued>,
-    /// No message goes out before this. Set by a send without an answer.
+    /// No message goes out before this. Set once several messages in a row got no answer.
     #[serde(default)]
     pub send_after_ms: i64,
+    /// The send IDs without an answer since the last answer, at most `PAUSE_AFTER`.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
+    /// The pause came from a reminder or escalation, so the outbox gets the next try.
+    #[serde(default)]
+    pub outbox_first: bool,
+    /// The send ID and try of an auth alert that has no answer yet.
+    #[serde(default)]
+    pub auth_alert: Option<(String, Attempt)>,
     #[serde(default)]
     pub synced_ms: Option<i64>,
     #[serde(default)]
@@ -258,18 +269,24 @@ impl State {
         self.outbox.push(queued);
     }
 
-    /// Each repeat of one message waits longer. The other messages wait a minute, so an outage
-    /// neither blocks polling nor starts a process every few seconds.
-    pub fn no_answer(&mut self, attempt: &mut Attempt, now_ms: i64) {
+    /// Each repeat of one message waits longer.
+    pub fn no_answer(&mut self, send_id: &str, attempt: &mut Attempt, now_ms: i64) {
         let wait = RETRY_MS << attempt.unanswered.min(4);
         attempt.unanswered += 1;
         attempt.retry_ms = now_ms + wait.min(RETRY_MAX_MS);
-        self.pause_sends(now_ms);
+        self.count_no_answer(send_id, now_ms);
     }
 
-    pub fn pause_sends(&mut self, now_ms: i64) {
-        self.send_after_ms = now_ms + RETRY_MS;
+    /// Different messages without an answer mean the server is down. All sends then wait a minute,
+    /// so an outage neither blocks polling nor starts a process every few seconds.
+    fn count_no_answer(&mut self, send_id: &str, now_ms: i64) {
         self.count_today(now_ms).send_failed += 1;
+        if self.unanswered.len() < PAUSE_AFTER && !self.unanswered.iter().any(|id| id == send_id) {
+            self.unanswered.push(send_id.to_owned());
+        }
+        if self.unanswered.len() >= PAUSE_AFTER {
+            self.send_after_ms = now_ms + RETRY_MS;
+        }
     }
 
     /// Whether an unanswered send may have opened this bot's conversation for the thread. Its ID is
