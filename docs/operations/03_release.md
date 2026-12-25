@@ -46,4 +46,23 @@ GitHub fails the held runs after 30 days. To start new ones, close and reopen th
 - A release stuck as a draft holds no tag. Delete it and start again.
 - If `finalize` fails, re-run the failed jobs. The release is already public, and the new run picks up any branch or pull request that the failed run made.
 - If `finalize` says that the branch holds other changes, delete or rename that branch, then re-run the failed jobs.
+- If `finalize` says that the branch is already merged into `main`, a merge commit recorded the version and was then reverted. Delete that branch, then re-run the failed jobs. If the revert was meant to stay, do neither.
+- If the version pull request conflicts because an older release's one merged first, use one of the two fixes below. Re-running `finalize` alone succeeds but keeps the conflict.
 - If GitHub no longer lets you re-run the job, run `node .github/scripts/set-release-version.cjs X.Y.Z` on a new branch and open a pull request. The Discord announcement waits for `finalize`, so post it by hand.
+
+### Clearing a version pull request conflict
+
+Either fix leaves one pull request that merges. Handle it as in [Merging the version pull request](#merging-the-version-pull-request).
+
+**Merge `main` into the branch.** This keeps the pull request. Replace `X.Y.Z` with the version it records:
+
+```sh
+git fetch origin
+git switch release/record-vX.Y.Z
+git merge --no-commit -X theirs origin/main
+node .github/scripts/set-release-version.cjs X.Y.Z
+git commit --all --no-edit
+git push origin release/record-vX.Y.Z
+```
+
+**Or start over.** Delete the branch `release/record-vX.Y.Z`, which closes the pull request. Then open that release's workflow run and re-run the `finalize` job, which opens a new one. GitHub also re-runs `announce_discord`, so with a webhook set the release is announced twice.

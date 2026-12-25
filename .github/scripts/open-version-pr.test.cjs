@@ -23,11 +23,13 @@ const IDENTITY = {
   GIT_CONFIG_NOSYSTEM: "1",
 };
 
-// Stands in for GitHub: pull requests live in a JSON file. `failLists` and `failCreates` reject that
-// many calls. Then `loseReply` opens the pull request but reports a failure, and `rival` is a pull
-// request someone else opens between this run's lookup and its create.
+// Stands in for GitHub: pull requests live in a JSON file, and one with no commits is refused.
+// `failLists` and `failCreates` reject that many calls. Then `loseReply` opens the pull request but
+// reports a failure, and `rival` is a pull request someone else opens between this run's lookup and
+// its create.
 const FAKE_GH = `#!${process.execPath}
 const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
 const [group, command, ...rest] = process.argv.slice(2);
 const flag = (name) => rest[rest.indexOf(name) + 1];
 const state = JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, "utf8"));
@@ -43,6 +45,9 @@ if (command === "list") {
   if (state.rival) { state.prs.push(state.rival); delete state.rival; }
   const same = (pr) => pr.state === "open" && !pr.isCrossRepository && pr.head === flag("--head") && pr.base === flag("--base");
   if (state.prs.some(same)) fail("a pull request for this branch already exists");
+  const range = flag("--base") + ".." + flag("--head");
+  const count = execFileSync("git", ["--git-dir", "../origin.git", "rev-list", "--count", range], { encoding: "utf8" });
+  if (count.trim() === "0") fail("No commits between " + range);
   const url = "https://github.test/pull/" + (state.prs.length + 1);
   const pr = { url, state: "open", isCrossRepository: false };
   for (const name of ["head", "base", "title", "body"]) pr[name] = flag("--" + name);
@@ -113,11 +118,16 @@ function setup(t, gh = {}) {
       },
     });
   const pulls = () => JSON.parse(fs.readFileSync(statePath, "utf8")).prs;
-  const applyVersion = () =>
-    execFileSync(process.execPath, [".github/scripts/set-release-version.cjs", VERSION], {
+  const endPulls = (as) => {
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    for (const pr of state.prs) pr.state = as;
+    fs.writeFileSync(statePath, JSON.stringify(state));
+  };
+  const applyVersion = (version = VERSION) =>
+    execFileSync(process.execPath, [".github/scripts/set-release-version.cjs", version], {
       cwd: work,
     });
-  return { applyVersion, commit, git, pulls, remote, run, work };
+  return { applyVersion, endPulls, commit, git, pulls, remote, run, work };
 }
 
 function assertSucceeded(result) {
@@ -253,6 +263,54 @@ test("refuses a branch that holds anything else and leaves it as it was", (t) =>
   assert.match(result.stderr, /holds changes other than version/);
   assert.equal(repo.remote(BRANCH), tip);
 });
+
+test("after a merge commit is reverted, says to delete the branch, and then a re-run works", (t) => {
+  const repo = setup(t);
+  assertSucceeded(repo.run());
+  const tip = repo.remote(BRANCH);
+  repo.git("merge", "--quiet", "--no-ff", "--no-edit", tip);
+  repo.git("revert", "--no-edit", "--mainline", "1", "HEAD");
+  repo.git("push", "--quiet", "origin", "main");
+  repo.endPulls("merged");
+
+  const failed = repo.run();
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /already merged into main.*Delete that branch, then re-run this job/);
+  assert.equal(repo.remote(BRANCH), tip);
+
+  repo.git("push", "--quiet", "origin", "--delete", BRANCH);
+  assertSucceeded(repo.run());
+  assert.equal(repo.git("rev-parse", `${repo.remote(BRANCH)}^`), repo.remote("main"));
+  assert.deepEqual(repo.pulls().map((pr) => pr.state), ["merged", "open"]);
+});
+
+// The two ways out that docs/operations/03_release.md gives.
+for (const way of ["deleting the branch", "merging main into the branch"]) {
+  test(`${way} clears the conflict left by an older release that merged first`, (t) => {
+    const repo = setup(t);
+    assertSucceeded(repo.run());
+    repo.applyVersion("987.6.4");
+    repo.git("commit", "--quiet", "--all", "--message", "record the older release");
+    repo.git("push", "--quiet", "origin", "main");
+    const mergeIntoMain = () => repo.git("merge-tree", "--write-tree", "main", repo.remote(BRANCH));
+    assertSucceeded(repo.run());
+    assert.throws(mergeIntoMain, "a re-run alone keeps the conflict");
+
+    if (way === "deleting the branch") {
+      repo.git("push", "--quiet", "origin", "--delete", BRANCH);
+      repo.endPulls("closed");
+    } else {
+      repo.git("checkout", "--quiet", "--detach", repo.remote(BRANCH));
+      repo.git("merge", "--quiet", "--no-commit", "-X", "theirs", "origin/main");
+      repo.applyVersion();
+      repo.git("commit", "--quiet", "--all", "--no-edit");
+      repo.git("push", "--quiet", "origin", `HEAD:refs/heads/${BRANCH}`);
+    }
+    assertSucceeded(repo.run());
+    mergeIntoMain();
+    assert.equal(repo.pulls().filter((pr) => pr.state === "open").length, 1);
+  });
+}
 
 test("a fork's pull request from the same branch name does not count", (t) => {
   const fork = { url: "https://github.test/pull/1", state: "open", isCrossRepository: true };
