@@ -1908,6 +1908,9 @@ mod tests {
         let args = &params["arguments"];
         let thread = args["threadId"].as_str().unwrap_or_default();
         let report_thread = matches!(thread, "full-report" | "cut-report");
+        if thread == "t-slow" {
+            thread::sleep(Duration::from_secs(1));
+        }
         match request["method"].as_str().unwrap_or_default() {
             "events/poll" => {
                 let stop = json!({"eventId": "e-1", "name": "thread.run_settled", "data": {"threadId": "t-1", "projectId": "p-1", "runId": RUN, "outcome": "completed", "occurredAt": settled_at}});
@@ -3218,6 +3221,202 @@ mod tests {
             ["bot-lead stop-t-1", "bot-lead approval"]
         );
         assert_eq!(*server.opened.borrow(), ["conv-stop-t-1"]);
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    /// A delivered wake whose reminder or escalation is due.
+    fn recovering(thread: &str, retries: u8, phase: Phase) -> WakeRecord {
+        let mut wake = record(&stop(thread, WakeKind::Failed), now_ms(), None);
+        let recovery = wake.recovery.as_mut().unwrap();
+        recovery.retries = retries;
+        recovery.phase = phase;
+        recovery.next_ms = now_ms();
+        wake
+    }
+
+    #[test]
+    fn an_unanswered_reminder_or_escalation_is_repeated_even_when_t3_settled_its_thread() {
+        let config = scratch("follow-up-settled");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let bots = Directory::fixture();
+        for (retries, to) in [
+            (0, "bot-lead stop-t-1-retry-1"),
+            (2, "bot-alert stop-t-1-escalation"),
+        ] {
+            for (case, tries) in [
+                ("settled", 2),
+                ("settled after a crash", 2),
+                ("archived", 1),
+                ("newer run", 1),
+                ("answered", 1),
+            ] {
+                let server = FakeServer::losing(&[false]);
+                let send =
+                    |bot: &str, task: Task, id: &str, text: &str| server.send(bot, task, id, text);
+                let mut state = State::default();
+                state.add_wake(recovering("t-1", retries, Phase::Waiting));
+                follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+                let mut state = restarted_later(&config, &mut state);
+                let wake = &mut state.wakes[0];
+                wake.thread_id = if case == "archived" {
+                    "t-archived".into()
+                } else {
+                    "t-settled".into()
+                };
+                match case {
+                    "settled after a crash" => {
+                        let recovery = wake.recovery.as_mut().unwrap();
+                        recovery.attempt.as_mut().unwrap().unanswered = 0;
+                    }
+                    "newer run" => wake.run_ordinal = Some(2),
+                    "answered" => wake.request_id = Some("r-1".into()),
+                    _ => {}
+                }
+                follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+                follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+                assert_eq!(server.sent_to(), vec![to; tries], "{case}");
+                let calls = server.calls.borrow();
+                let same = |text: &str| text.replace("t-settled", "t-1");
+                assert!(calls.iter().all(|c| same(&c.1) == calls[0].1), "{calls:?}");
+                let ended = state.wakes[0].acted == Some(true);
+                assert_eq!(ended, tries == 1, "{case}");
+            }
+        }
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn an_escalation_after_a_slow_refused_reminder_waits_for_the_next_pass_and_still_goes_out() {
+        let config = scratch("slow-refusal");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let bots = Directory::fixture();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let send = |bot: &str, _: Task, id: &str, _: &str| {
+            clock::skip_ms(61_000);
+            calls.borrow_mut().push(format!("{bot} {id}"));
+            match bot {
+                "bot-alert" => Ok("conv-alert".into()),
+                _ => Err("openmausbot exited exit status: 5: not allowed".into()),
+            }
+        };
+        let mut state = State::default();
+        state.add_wake(recovering("t-1", 0, Phase::Waiting));
+        follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+        assert_eq!(*calls.borrow(), ["bot-lead stop-t-1-retry-1"]);
+        let mut state = restarted_later(&config, &mut state);
+        state.wakes[0].thread_id = "t-settled".into();
+        follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+        assert_eq!(calls.borrow()[1..], ["bot-alert stop-t-1-escalation"]);
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_read_does_not_let_a_send_start_after_the_minute() {
+        let config = scratch("slow-read");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let bots = Directory::fixture();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let send = |_: &str, _: Task, id: &str, _: &str| {
+            clock::skip_ms(59_500);
+            calls.borrow_mut().push(id.to_owned());
+            Ok(format!("conv-{id}"))
+        };
+        // Reading t-slow takes the second that was left.
+        let mut state = State::default();
+        for thread in ["t-1", "t-slow"] {
+            state.queue(stop(thread, WakeKind::Parked));
+        }
+        flush_outbox(&config, &mcp, &escalating(), &mut state, send);
+        assert_eq!(*calls.borrow(), ["stop-t-1"]);
+        assert_eq!(
+            state.outbox[0].sent_as, None,
+            "it may still take a new route"
+        );
+        flush_outbox(&config, &mcp, &escalating(), &mut state, send);
+        assert_eq!(calls.take(), ["stop-t-1", "stop-t-slow"]);
+
+        let mut state = State::default();
+        for thread in ["t-1", "t-slow"] {
+            state.add_wake(recovering(thread, 0, Phase::Waiting));
+        }
+        follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+        assert_eq!(*calls.borrow(), ["stop-t-1-retry-1"]);
+        follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+        assert_eq!(calls.take(), ["stop-t-1-retry-1", "stop-t-slow-retry-1"]);
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn the_follow_up_that_is_due_the_longest_goes_first() {
+        let config = scratch("follow-up-order");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let bots = Directory::fixture();
+        let server = FakeServer::default();
+        let mut state = State::default();
+        let mut add = |thread: &str, due: i64, repeat: bool| {
+            let mut wake = recovering(thread, 0, Phase::Waiting);
+            let recovery = wake.recovery.as_mut().unwrap();
+            recovery.next_ms = now_ms() - due * 60_000;
+            if repeat {
+                recovery.next_ms -= HOUR_MS;
+                recovery.attempt = Some(Attempt {
+                    target: Target::pick(&State::default(), "bot-lead", thread, None, false),
+                    unanswered: 1,
+                    retry_ms: now_ms() - due * 60_000,
+                });
+            }
+            state.add_wake(wake);
+        };
+        add("new", 1, false);
+        add("repeat", 9, true);
+        add("old", 20, false);
+        // Refused five minutes ago. Its next_ms is still in the future.
+        let refused = stop("refused", WakeKind::Parked);
+        let phase = Phase::Escalate("delivery failed".into());
+        state.add_wake(record(&refused, now_ms() - 5 * 60_000, Some(phase)));
+        let send = |bot: &str, task: Task, id: &str, text: &str| server.send(bot, task, id, text);
+        follow_up(&config, &mcp, &escalating(), &mut state, &bots, send);
+        assert_eq!(
+            server.sent_to(),
+            [
+                "bot-lead stop-old-retry-1",
+                "bot-lead stop-repeat-retry-1",
+                "bot-alert stop-refused-escalation",
+                "bot-lead stop-new-retry-1"
+            ]
+        );
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_auth_alert_keeps_its_bot_when_the_route_changes_unless_that_bot_refuses() {
+        let config = scratch("auth-route");
+        let changed = Routes {
+            default: Some("bot-next".into()),
+            ..routes()
+        };
+        for (refused, want) in [
+            (false, vec!["bot-default", "bot-default"]),
+            (true, vec!["bot-default", "bot-default", "bot-next"]),
+        ] {
+            let bots = std::cell::RefCell::new(Vec::new());
+            let send = |bot: &str, _: Task, _: &str, _: &str| {
+                bots.borrow_mut().push(bot.to_owned());
+                match bots.borrow().len() {
+                    1 => Err(UNREACHABLE.into()),
+                    2 if refused => Err("openmausbot exited exit status: 7: no such bot".into()),
+                    _ => Ok("conv-alert".into()),
+                }
+            };
+            let mut state = State::default();
+            alert_auth(&config, &routes(), &mut state, send);
+            for _ in 0..3 {
+                state = restarted_later(&config, &mut state);
+                alert_auth(&config, &changed, &mut state, send);
+            }
+            assert_eq!(*bots.borrow(), want);
+            assert_eq!(state.failed_auth_alert, None);
+        }
         fs::remove_dir_all(config.config_dir).unwrap();
     }
 
