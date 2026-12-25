@@ -14,6 +14,6 @@ cp .agents/skills/verify-outbox-recovery/scripts/check.rs "$crate/src/main.rs"
 export T3_WAKE_SOURCE="$PWD/crates/t3-wake/src/main.rs"
 export T3_WAKE_CONFIG_DIR="$work" T3_WAKE_STATE_DIR="$work"
 
-cargo test --frozen --quiet --manifest-path "$work/Cargo.toml" --target-dir "$work/target" \
+cargo test --offline --quiet --manifest-path "$work/Cargo.toml" --target-dir "$work/target" \
   -p t3-wake --bin t3-wake -- --exact outbox_recovery --nocapture > "$work/test.log"
 grep -F 'test result: ok. 1 passed;' "$work/test.log"

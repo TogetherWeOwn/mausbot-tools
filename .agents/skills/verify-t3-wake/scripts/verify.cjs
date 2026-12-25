@@ -29,12 +29,15 @@ const archiving = ["bot-approval", "bot-lead"].flatMap((bot) => [
 ]).concat("whoami --json");
 const occurredAt = new Date(Date.now() - 90_000).toISOString();
 let settled = false;
+let outage = false;
 
 function readTool(name, { threadId, afterPosition, beforePosition, view }) {
   if (name === "t3_thread_list") return { threads: [] };
   if (name === "list_thread_pull_requests") return { pullRequests: [] };
   assert.equal(name, "t3_thread_read");
-  const thread = { threadId, title: "Sample", runCount: 2, settled };
+  // By the time the outage ends, the question is answered and the approval still waits.
+  const pendingRequestCount = outage && threadId === "confirm" ? 1 : 0;
+  const thread = { threadId, title: "Sample", runCount: 2, settled, pendingRequestCount };
   if (view === "activity") {
     if (beforePosition === undefined) {
       const recent = { position: 1, type: "tool_call", status: "completed", itemId: "turn-item:tool" };
@@ -92,8 +95,17 @@ if [ "$1" = whoami ]; then
   printf '{"url":"%s","session":{"kind":"loopback"}}\\n' "\${T3_WAKE_URL%/mcp}"
   exit
 fi
+if [ "$1" = status ]; then exit 5; fi
 printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >> "$HOME/calls"
 task=$4
+for arg; do
+  if [ "$last" = --send-id ]; then echo "$2 $arg" >> "$HOME/ids"; fi
+  last=$arg
+done
+if [ -e "$HOME/down" ]; then
+  echo '{"ok":false,"error":"cannot reach OpenMausBot with ${token}","exitCode":5}'
+  exit 5
+fi
 if [ "$task" = new ]; then task=task-$2; fi
 printf '{"taskId":"%s"}\\n' "$task"
 `;
@@ -121,8 +133,46 @@ async function runOnce(env, flags) {
   return log;
 }
 
+// Every tick is a new process on the same state. The third and fourth start once the waits are over.
+async function verifyOutage(env, state, polls) {
+  const read = (file) => fs.readFileSync(`${env.HOME}/${file}`, "utf8").split("\n").filter(Boolean);
+  const file = `${state}/state.json`;
+  fs.writeFileSync(`${env.HOME}/down`, "");
+  for (const [tick, sends] of [[1, 1], [2, 1], [3, 2], [4, 4]]) {
+    console.log("tick", tick);
+    if (tick > 2) {
+      const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+      saved.send_after_ms = 0;
+      for (const { attempt } of saved.outbox) if (attempt) attempt.retry_ms = 0;
+      fs.writeFileSync(file, JSON.stringify(saved));
+    }
+    if (tick === 4) fs.rmSync(`${env.HOME}/down`);
+    const log = await runOnce(env, "--once");
+    const ids = read("ids");
+    console.log("send ids", ids, "state", fs.readFileSync(file, "utf8").replace(/\s+/g, " "));
+    assert.equal(ids.length, sends, "one try per tick while the server is down, none during a wait");
+    const failed = /failed: openmausbot exited exit status: 5: cannot reach OpenMausBot \(to=new\), retry in 60s/;
+    if (tick % 2) assert.match(log, failed);
+    else assert.doesNotMatch(log, /failed:/);
+  }
+  const [question, approval, stop, repeat] = read("ids");
+  assert.match(question, /^bot-lead t3w-question-/);
+  assert.match(approval, /^bot-approval t3w-approval-/);
+  assert.match(stop, /^bot-lead t3w-parked-/);
+  assert.equal(repeat, approval, "a repeat keeps its bot and send ID");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(saved.outbox, []);
+  assert.deepEqual(saved.wakes.map((w) => [w.kind, w.undelivered, w.acted]).sort(), [
+    ["approval", false, null],
+    ["parked", false, null],
+    ["question", true, true],
+  ]);
+  assert.equal(saved.conversations.length, 2);
+  assert.ok(Object.values(polls).every(Boolean), "polling went on during the outage");
+}
+
 async function verify(mode) {
-  assert.ok(["doctor", "restart"].includes(mode), "usage: verify.cjs doctor|restart");
+  assert.ok(["doctor", "restart", "outage"].includes(mode), "usage: verify.cjs doctor|restart|outage");
   const dry = mode === "doctor";
   const polls = {};
   let requestError;
@@ -136,6 +186,8 @@ async function verify(mode) {
   try {
     const state = `${root}/state`;
     fs.mkdirSync(state);
+    outage = mode === "outage";
+    if (outage) routes.escalation = "bot-alert";
     fs.writeFileSync(`${root}/routes.json`, JSON.stringify(routes));
     fs.writeFileSync(`${root}/token`, token, { mode: 0o600 });
     fs.writeFileSync(`${root}/openmausbot`, sender, { mode: 0o700 });
@@ -152,8 +204,9 @@ async function verify(mode) {
       T3_WAKE_URL: `http://127.0.0.1:${server.address().port}/mcp`,
     };
     console.log(JSON.stringify({ env, routes, streams, occurredAt }));
+    if (outage) await verifyOutage(env, state, polls);
     let cursors = {};
-    for (let tick = 1; tick <= (dry ? 1 : 3); tick++) {
+    for (let tick = 1; !outage && tick <= (dry ? 1 : 3); tick++) {
       console.log("tick", tick);
       settled = tick === 3;
       const log = await runOnce(env, dry ? "--dry-run --once" : "--once");
