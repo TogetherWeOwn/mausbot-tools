@@ -332,11 +332,7 @@ fn opening_and_restart_conservation() {
                     state.queue(thread_wake("2", WakeKind::Question, now + 1));
                 }
                 let mut added_second = same_batch_split;
-                let expected = if same_batch_split {
-                    vec!["stop-1", "stop-2"]
-                } else {
-                    vec!["stop-1", "stop-2"]
-                };
+                let expected = vec!["stop-1", "stop-2"];
                 let step = std::cell::Cell::new(0usize);
                 let crashed = std::cell::Cell::new(false);
                 state.save(&config.state_path, now_ms()).expect("init save");
@@ -354,6 +350,7 @@ fn opening_and_restart_conservation() {
                     };
                     crashed.set(false);
                     flush_outbox(&config, &mcp, &routes, &mut current, |dest, task, id, text| {
+                        assert!(!crashed.get(), "another send ran after the simulated crash");
                         let saved = State::load(&config.state_path).expect("disk at send");
                         assert_eq!(
                             wake_ids(&saved),
@@ -384,6 +381,8 @@ fn opening_and_restart_conservation() {
                             _ => Wire::ArrivedOk,
                         };
                         if matches!(wire, Wire::ArrivedCrashBeforeSave) {
+                            // End this pass before a sibling can checkpoint the accepted send.
+                            clock::skip_ms(SEND_PASS_MS);
                             crashed.set(true);
                         }
                         bot.deliver(dest, task, id, text, wire)
@@ -633,7 +632,7 @@ fn feed_cursor_gap_replay() {
 fn recovery_checkpoint_and_restart() {
     let config = scratch_config("recovery-checkpoint");
     let mcp = Mcp::new(String::new(), String::new());
-    let bots = Directory::default();
+    let bots = Directory::fixture();
     let routes = Routes {
         escalation: Some("bot-alert".into()),
         projects: HashMap::from([(

@@ -26,7 +26,14 @@ The abstract protocol model lives in [StopLifecycle.tla](model/StopLifecycle.tla
 Check it with the `/statechart` skill whenever you change the order of feed reads, cursor saves, gap reconciliation, pre-send checkpoints, restarts, or wire answers.
 `/statechart` reports shortest counterexamples in plain words when an invariant breaks and draws the state graph when every invariant holds.
 
-The model checks two stops on one thread for one non-fresh bot under four invariants and `NoDeadlock`.
+To run TLC directly, set `TLA2TOOLS` to the absolute path of the tools jar and run from the repository root.
+
+```bash
+(cd .agents/skills/verify-outbox-recovery/model && java -cp "$TLA2TOOLS" tlc2.TLC -workers 1 StopLifecycle)
+```
+
+TLC checks the types, deadlocks and four safety invariants for two stops on one thread for one non-fresh bot.
+The model abstracts away retry times and scheduling. The Rust tests cover pause thresholds, pass limits and order.
 
 - `NoSilentDrop` requires each stop to remain ahead of `diskCursor`, covered by `diskGap`, present in `diskOutbox`, or recorded in `diskWake`.
 - `AtMostOneConversation` requires `serverConvs <= 1` across unanswered sends, crashes, and restarts.
@@ -38,7 +45,7 @@ The model checks two stops on one thread for one non-fresh bot under four invari
 `scripts/check.sh` passes only when all four checks report zero violations.
 
 1. `outbox_recovery` enumerates all 340 ordered queues of 1 to 4 driver-conversation questions across 1,948 send boundaries and earlier timeout sequences. It reloads `state.json` on entry to the sender and checks wake ID conservation, `sent_as`, and `attempt` presence for attempted batches while later batches remain unmarked. After three consecutive timeouts on distinct messages the checker resumes flushing after the pause.
-2. `opening_and_restart_conservation` checks 50 two-stop scenarios on one non-fresh `(bot, thread)` across split batches, second-poll arrivals, crashes before post-send save, lost answers, unreachable sends, and refusals. It requires wake ID conservation on disk before every send, a persisted `attempt` matching the `Task`, at most one opened conversation, identical `(bot, task, text)` on repeats, and a delivered or recorded outcome for every stop.
+2. `opening_and_restart_conservation` checks 50 two-stop scenarios on one non-fresh `(bot, thread)` across split batches, second-poll arrivals, crashes before post-send save, lost answers, unreachable sends, and refusals. A simulated crash exhausts the pass budget so a later batch cannot save the accepted delivery before restart. It requires wake ID conservation on disk before every send, a persisted `attempt` matching the `Task`, at most one opened conversation, identical `(bot, task, text)` on repeats, and a delivered or recorded outcome for every stop.
 3. `feed_cursor_gap_replay` checks cursor-held replay after restart, 503 poll errors, and truncated polls behind a delayed earlier wake. It requires no duplicate send on replay and recovery of the missed run into one conversation.
 4. `recovery_checkpoint_and_restart` checks 15 recovery scenarios across reminder and escalation stages under crashes, lost answers, unreachable sends, and refusals. It requires a persisted `recovery.attempt` on disk before every send, at most one opened conversation per bot, and a terminal phase or retry advance.
 
@@ -49,9 +56,9 @@ These checks exclude power loss mid-fsync, multi-writer races, GitHub check poll
 
 ## Check for drift
 
-Last checked against `1e62a93f9166ed27bccac5298d928df534d82ad0`. Compare the working tree with this commit.
+Last checked against `1e6af70e603f94faf5cbc185e9f12e9d87778e8d`. Compare the working tree with this commit.
 
-- In [main.rs](../../../crates/t3-wake/src/main.rs), check `drain`, `reconcile_gap`, `reconcile`, `flush_outbox`, `boundary::prepare_due`, `boundary::checkpoint_batch`, `boundary::checkpoint_recovery`, `boundary::deliver_checkpointed`, `follow_up`, and `recover`.
+- In [main.rs](../../../crates/t3-wake/src/main.rs), check `tick`, `send_due`, `Pass::over`, `drain`, `reconcile_gap`, `reconcile`, `flush_outbox`, `boundary::prepare_due`, `boundary::checkpoint_batch`, `boundary::checkpoint_recovery`, `boundary::deliver_checkpointed`, `follow_up`, and `recover`.
 - In [store.rs](../../../crates/t3-wake/src/store.rs), check `State::queue`, `opening`, `take_due`, `add_wake`, `run_covered`, `save`, `checkpoint`, `load`, and `write_atomic`.
 
 To check sensitivity in a disposable copy, apply any one of these edits and confirm `scripts/check.sh` fails.
