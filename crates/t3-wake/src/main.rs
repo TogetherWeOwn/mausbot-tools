@@ -122,8 +122,7 @@ fn run() -> Result<(), String> {
     let mcp = Mcp::new(config.url.clone(), config.token()?);
     let mut state = State::load(&config.state_path).map_err(|e| format!("state: {e}"))?;
     let (mut routes, mut revision) = config.routes()?;
-    let mut attempts: HashMap<String, u32> = HashMap::new();
-    let mut decided: HashSet<String> = HashSet::new();
+    let mut runtime = Runtime::default();
     log!(
         "start url={} dry_run={} routes={} default={}",
         config.url,
@@ -135,112 +134,26 @@ fn run() -> Result<(), String> {
         state.last_logged_day = Some(day_of(now_ms() - 86_400_000));
     }
     state.synced_ms.get_or_insert_with(now_ms);
-    let mut archive_due_ms = 0;
     loop {
         match config.routes() {
             Ok(fresh) => (routes, revision) = fresh,
             Err(why) => log!("routes unreadable, keeping the last good copy: {why}"),
         }
-        if state.activity.routes_changed(&revision) {
-            decided.clear();
-        }
         let bots = Directory::default();
-        let send = |bot: &str, task: Task, id: &str, text: &str| {
-            if routes.escalation.is_some() && bots.unavailable(bot) {
-                return Err("destination unavailable".into());
-            }
-            openmausbot::send(bot, task, id, text)
+        let env = TickEnv {
+            config: &config,
+            mcp: &mcp,
+            routes: &routes,
+            revision: &revision,
+            bots: &bots,
         };
-        state.activity.begin_tick();
-        let tick_ms = now_ms();
-        let mut clean = true;
-        let mut next_poll_ms = 30_000;
-        for stream in STREAMS {
-            match drain(
-                &mcp,
-                &routes,
-                &mut state,
-                &mut attempts,
-                &mut decided,
-                stream,
-            ) {
-                Ok((ms, done)) => {
-                    clean &= done;
-                    next_poll_ms = next_poll_ms.min(ms);
-                    send_due(&config, &mcp, &routes, &mut state, &bots, send);
-                }
-                Err(McpError::Unauthorized) => {
-                    log!("T3 rejected the token (401)");
-                    alert_auth(&config, &routes, &mut state, send);
-                    next_poll_ms = 60_000;
-                    clean = false;
-                    break;
-                }
-                Err(why) => {
-                    log!("poll {stream} failed: {why}");
-                    next_poll_ms = next_poll_ms.max(30_000);
-                    clean = false;
-                }
-            }
-        }
-        if clean {
-            match reconcile_gap(&mcp, &routes, &mut state, &mut attempts, tick_ms) {
-                Ok(()) => {}
-                Err(McpError::Unauthorized) => alert_auth(&config, &routes, &mut state, send),
-                Err(why) => log!("reconcile failed, will retry: {why}"),
-            }
-            if state.gap_from_ms.is_none() {
-                state.synced_ms = Some(tick_ms);
-            }
-        }
-        let listed = match mcp.live_threads().and_then(|(threads, complete)| {
-            scan_cards(&mcp, &routes, &mut state, &mut attempts, &threads)?;
-            wake_watching(&mcp, &routes, &mut state, &threads, complete)?;
-            Ok(complete)
-        }) {
-            Ok(complete) => complete,
-            Err(McpError::Unauthorized) => {
-                alert_auth(&config, &routes, &mut state, send);
-                false
-            }
-            Err(why) => {
-                log!("live thread scan failed: {why}");
-                false
-            }
-        };
-        flush_held(&config, &mcp, &routes, &mut state);
-        send_due(&config, &mcp, &routes, &mut state, &bots, send);
-        if !config.dry_run && routes.escalation.is_some() && now_ms() >= state.send_after_ms {
-            // A paused bot cannot consume even a wake still waiting for its bundle. A wake that was
-            // sent before finds out when it is repeated.
-            for queued in std::mem::take(&mut state.outbox) {
-                if queued.sent_as.is_none() && bots.unavailable(&queued.wake.bot) {
-                    delivery_failed(
-                        &mut state,
-                        &queued,
-                        Phase::Escalate("destination unavailable".into()),
-                    );
-                } else {
-                    state.queue(queued);
-                }
-            }
-        }
-        follow_up(&config, &mcp, &routes, &mut state, &bots, send);
-        state.activity.end_tick(listed);
-        if now_ms() >= archive_due_ms {
-            archive_finished(&config, &mcp, &mut state, |args, limit| {
-                cli::run("openmausbot", args, limit)
-            });
-            archive_due_ms = now_ms() + ARCHIVE_EVERY_MS;
-        }
-        report_days(&mut state);
-        if !config.dry_run {
-            let now = now_ms();
-            if let Err(why) = state.save(&config.state_path, now) {
-                log!("cannot save state: {why}");
-            }
-            let _ = store::write_atomic(&config.heartbeat_path, now.to_string().as_bytes());
-        }
+        let next_poll_ms = tick(
+            &env,
+            &mut state,
+            &mut runtime,
+            openmausbot::send,
+            |args, limit| cli::run("openmausbot", args, limit),
+        );
         if config.once {
             return Ok(());
         }
@@ -251,6 +164,135 @@ fn run() -> Result<(), String> {
             next_poll_ms.min(next_send_ms).clamp(5_000, 120_000),
         ));
     }
+}
+
+#[derive(Default)]
+struct Runtime {
+    attempts: HashMap<String, u32>,
+    decided: HashSet<String>,
+    archive_due_ms: i64,
+}
+
+struct TickEnv<'a> {
+    config: &'a Config,
+    mcp: &'a Mcp,
+    routes: &'a Routes,
+    revision: &'a str,
+    bots: &'a Directory,
+}
+
+fn tick(
+    env: &TickEnv,
+    state: &mut State,
+    runtime: &mut Runtime,
+    raw_send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+    run_cli: impl Fn(&[&str], Duration) -> Result<String, String>,
+) -> u64 {
+    let TickEnv {
+        config,
+        mcp,
+        routes,
+        revision,
+        bots,
+    } = *env;
+    if state.activity.routes_changed(revision) {
+        runtime.decided.clear();
+    }
+    let send = |bot: &str, task: Task, id: &str, text: &str| {
+        if routes.escalation.is_some() && bots.unavailable(bot) {
+            return Err("destination unavailable".into());
+        }
+        raw_send(bot, task, id, text)
+    };
+    state.activity.begin_tick();
+    let tick_ms = now_ms();
+    let mut clean = true;
+    let mut next_poll_ms = 30_000;
+    for stream in STREAMS {
+        match drain(
+            mcp,
+            routes,
+            state,
+            &mut runtime.attempts,
+            &mut runtime.decided,
+            stream,
+        ) {
+            Ok((ms, done)) => {
+                clean &= done;
+                next_poll_ms = next_poll_ms.min(ms);
+                send_due(config, mcp, routes, state, bots, send);
+            }
+            Err(McpError::Unauthorized) => {
+                log!("T3 rejected the token (401)");
+                alert_auth(config, routes, state, send);
+                next_poll_ms = 60_000;
+                clean = false;
+                break;
+            }
+            Err(why) => {
+                log!("poll {stream} failed: {why}");
+                next_poll_ms = next_poll_ms.max(30_000);
+                clean = false;
+            }
+        }
+    }
+    if clean {
+        match reconcile_gap(mcp, routes, state, &mut runtime.attempts, tick_ms) {
+            Ok(()) => {}
+            Err(McpError::Unauthorized) => alert_auth(config, routes, state, send),
+            Err(why) => log!("reconcile failed, will retry: {why}"),
+        }
+        if state.gap_from_ms.is_none() {
+            state.synced_ms = Some(tick_ms);
+        }
+    }
+    let listed = match mcp.live_threads().and_then(|(threads, complete)| {
+        scan_cards(mcp, routes, state, &mut runtime.attempts, &threads)?;
+        wake_watching(mcp, routes, state, &threads, complete)?;
+        Ok(complete)
+    }) {
+        Ok(complete) => complete,
+        Err(McpError::Unauthorized) => {
+            alert_auth(config, routes, state, send);
+            false
+        }
+        Err(why) => {
+            log!("live thread scan failed: {why}");
+            false
+        }
+    };
+    flush_held(config, mcp, routes, state);
+    send_due(config, mcp, routes, state, bots, send);
+    if !config.dry_run && routes.escalation.is_some() && now_ms() >= state.send_after_ms {
+        // A paused bot cannot consume even a wake still waiting for its bundle. A wake that was
+        // sent before finds out when it is repeated.
+        for queued in std::mem::take(&mut state.outbox) {
+            if queued.sent_as.is_none() && bots.unavailable(&queued.wake.bot) {
+                delivery_failed(
+                    state,
+                    &queued,
+                    Phase::Escalate("destination unavailable".into()),
+                );
+            } else {
+                state.queue(queued);
+            }
+        }
+    }
+    follow_up(config, mcp, routes, state, bots, send);
+    state.activity.end_tick(listed);
+    if now_ms() >= runtime.archive_due_ms {
+        archive_finished(config, mcp, state, run_cli);
+        runtime.archive_due_ms = now_ms() + ARCHIVE_EVERY_MS;
+    }
+    report_days(state);
+    if !config.dry_run {
+        let now = now_ms();
+        if let Err(why) = state.save(&config.state_path, now) {
+            log!("cannot save state: {why}");
+        }
+        let _ = store::write_atomic(&config.heartbeat_path, now.to_string().as_bytes());
+    }
+    next_poll_ms
 }
 
 // Waiting cards have no event and do not count as pending requests. Resume
@@ -292,7 +334,7 @@ fn scan_cards(
                 occurred_at_ms: card.updated_ms.unwrap_or_else(now_ms),
                 is_subagent_child: false,
             };
-            done &= handle(mcp, routes, state, attempts, &event)?;
+            done &= handle(mcp, routes, state, attempts, &event)?.advance_cursor();
         }
         if done {
             state.activity.cards_done(thread, covered);
@@ -385,7 +427,8 @@ fn wake_watching(
         };
         // No shared attempt count: a run that cannot be decided yet is observed again, never given up.
         let mut attempts = HashMap::new();
-        let decided = handle_by(mcp, routes, state, &mut attempts, &event, Some(deadline))?;
+        let decided =
+            handle_by(mcp, routes, state, &mut attempts, &event, Some(deadline))?.advance_cursor();
         if let Some(known) = state.watches.get_mut(&thread.thread_id) {
             known.checks = if decided {
                 WatchedChecks::Decided
@@ -448,16 +491,13 @@ fn reconcile(
             Err(McpError::Unauthorized) => return Err(McpError::Unauthorized),
             Err(why) => {
                 let why = format!("run unreadable: {why}");
-                complete &= give_up_or_retry(state, attempts, &key, &thread.thread_id, &why);
+                complete &= give_up_or_retry(state, attempts, &key, &thread.thread_id, &why)
+                    .advance_cursor();
                 continue;
             }
         };
         attempts.remove(&key);
-        if state
-            .wakes
-            .iter()
-            .any(|w| w.thread_id == thread.thread_id && w.sent_ms >= settled_ms)
-        {
+        if state.run_covered(&thread.thread_id, &run_id, settled_ms) {
             continue;
         }
         let event = reconciled(
@@ -466,7 +506,7 @@ fn reconcile(
             EventKind::RunSettled { run_id, outcome },
             settled_ms,
         );
-        complete &= handle(mcp, routes, state, attempts, &event)?;
+        complete &= handle(mcp, routes, state, attempts, &event)?.advance_cursor();
     }
     for thread in mcp.list_threads(&["waiting"], None)? {
         if !state.activity.requests_due(&thread, gap_from) {
@@ -515,7 +555,7 @@ fn reconcile(
                 },
                 request.updated_ms.unwrap_or_else(now_ms),
             );
-            done &= handle(mcp, routes, state, attempts, &event)?;
+            done &= handle(mcp, routes, state, attempts, &event)?.advance_cursor();
         }
         complete &= done && state.activity.requests_done(&thread, gap_from, covered);
     }
@@ -542,6 +582,7 @@ fn drain(
     stream: &str,
 ) -> Result<(u64, bool), McpError> {
     let mut next_poll_ms = 30_000;
+    let mut caught_up = false;
     for _ in 0..10 {
         let poll = mcp
             .poll(stream, state.cursors.get(stream).map(String::as_str))
@@ -555,17 +596,18 @@ fn drain(
         }
         state.count_today(now).malformed += u32::try_from(poll.malformed).unwrap_or(u32::MAX);
         let done = run_batch(&poll.events, decided, |event| {
-            handle(mcp, routes, state, attempts, event)
+            handle(mcp, routes, state, attempts, event).map(StopOutcome::advance_cursor)
         })?;
         if !done {
             return Ok((next_poll_ms, false));
         }
         state.cursors.insert(stream.to_owned(), poll.cursor);
         if !poll.has_more {
+            caught_up = true;
             break;
         }
     }
-    Ok((next_poll_ms, true))
+    Ok((next_poll_ms, caught_up))
 }
 
 fn decided_key(event: &Event) -> String {
@@ -599,13 +641,33 @@ fn run_batch(
     Ok(true)
 }
 
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopOutcome {
+    Queued,
+    Held,
+    Skipped(Skip),
+    Duplicate,
+    Deferred,
+    GaveUp,
+}
+
+impl StopOutcome {
+    fn advance_cursor(self) -> bool {
+        !matches!(
+            self,
+            StopOutcome::Deferred | StopOutcome::Skipped(Skip::ChecksChanged)
+        )
+    }
+}
+
 fn handle(
     mcp: &Mcp,
     routes: &Routes,
     state: &mut State,
     attempts: &mut HashMap<String, u32>,
     event: &Event,
-) -> Result<bool, McpError> {
+) -> Result<StopOutcome, McpError> {
     handle_by(mcp, routes, state, attempts, event, None)
 }
 
@@ -617,14 +679,14 @@ fn handle_by(
     attempts: &mut HashMap<String, u32>,
     event: &Event,
     github_deadline: Option<Instant>,
-) -> Result<bool, McpError> {
+) -> Result<StopOutcome, McpError> {
     if decide::still_settling(event, now_ms()) {
         log!(
             "hold thread={} {}: a poll must pass before a completed run is decided",
             event.thread_id,
             event_label(event)
         );
-        return Ok(false);
+        return Ok(StopOutcome::Deferred);
     }
     let mut snapshot = match &event.kind {
         EventKind::RunSettled { run_id, outcome }
@@ -696,7 +758,7 @@ fn handle_by(
         let facts = &mut snapshot.facts;
         if !replay && !add_facts(mcp, &mut state.activity, event, facts, github_deadline) {
             log!("facts thread={} request deferred", event.thread_id);
-            return Ok(false);
+            return Ok(StopOutcome::Deferred);
         }
         decision = decide(event, &snapshot, routes);
     }
@@ -705,7 +767,10 @@ fn handle_by(
         log!("{}", skip_audit(&event.thread_id, &snapshot.facts));
     }
     let Decision::Wake(wake) = decision else {
-        return Ok(decision != Decision::Skip(Skip::ChecksChanged));
+        let Decision::Skip(skip) = decision else {
+            unreachable!();
+        };
+        return Ok(StopOutcome::Skipped(skip));
     };
     if wake.via == Some(Via::UnknownDriver) {
         let driver = snapshot.driver.as_ref();
@@ -719,7 +784,7 @@ fn handle_by(
     }
     if state.already_sent(&wake.send_id) || state.covered_by_notice(&wake) {
         log!("skip duplicate thread={} bot={}", wake.thread_id, wake.bot);
-        return Ok(true);
+        return Ok(StopOutcome::Duplicate);
     }
     let limit = if wake.kind == WakeKind::Approval {
         Cap::Send
@@ -739,7 +804,7 @@ fn handle_by(
                 "cap thread={} watched checks are observed again",
                 wake.thread_id
             );
-            return Ok(false);
+            return Ok(StopOutcome::Deferred);
         }
         Cap::Hold => {
             log!(
@@ -748,7 +813,7 @@ fn handle_by(
                 wake.kind.as_str()
             );
             state.hold(wake, event.occurred_at_ms);
-            return Ok(true);
+            return Ok(StopOutcome::Held);
         }
     };
     attempts.remove(&event.id);
@@ -760,7 +825,7 @@ fn handle_by(
         sent_as: None,
         attempt: None,
     });
-    Ok(true)
+    Ok(StopOutcome::Queued)
 }
 
 // Only a budget deferral holds the poll cursor. Unavailable facts are optional.
@@ -883,10 +948,7 @@ fn flush_outbox(
             Err(_) => delivery_failed(state, &q, Phase::Unresolved("no current route".into())),
         }
     }
-    let due = state.take_due(now_ms(), routes);
-    // Keep every batch on disk, but only mark the one about to cross the send boundary. What this
-    // pass does not reach stays ahead of newer wakes.
-    state.outbox.splice(0..0, due.iter().flatten().cloned());
+    let due = boundary::prepare_due(state, now_ms(), routes);
     let pass = Pass::start();
     for batch in due {
         if now_ms() < state.send_after_ms || pass.over() {
@@ -907,7 +969,7 @@ fn flush_outbox(
         {
             continue;
         }
-        let mut attempt = batch[0].attempt.clone().unwrap_or_else(|| {
+        let attempt = batch[0].attempt.clone().unwrap_or_else(|| {
             let fresh = first.conversation.is_none() && routes.fresh_for(&first.bot);
             Attempt::new(Target::pick(
                 state,
@@ -944,113 +1006,28 @@ fn flush_outbox(
         if pass.over() {
             return;
         }
-        for q in &mut state.outbox {
-            if batch
-                .iter()
-                .any(|member| member.wake.send_id == q.wake.send_id)
-            {
-                q.sent_as = Some(send_id.clone());
-                q.attempt = Some(attempt.clone());
+        let in_flight = match boundary::checkpoint_batch(config, state, batch, send_id, attempt) {
+            Ok(in_flight) => in_flight,
+            Err(why) => {
+                log!("cannot save state before send: {why}");
+                return;
             }
-        }
-        let texts: Vec<&str> = batch.iter().map(|q| q.wake.text.as_str()).collect();
-        let text = bundle_text(&texts);
-        if !config.dry_run
-            && let Err(why) = state.save(&config.state_path, now_ms())
-        {
-            log!("cannot save state before send bot={}: {why}", first.bot);
-            return;
-        }
-        state
-            .outbox
-            .retain(|q| q.sent_as.as_ref() != Some(&send_id));
+        };
         if config.dry_run {
-            log!(
-                "dry-run would send bot={} id={send_id} wakes={} {}",
-                first.bot,
-                batch.len(),
-                attempt.target.describe()
-            );
+            in_flight.finish_dry_run();
             continue;
         }
-        let sent = deliver(
-            state,
-            &attempt.target,
-            &first.thread_id,
-            || title,
-            |task| send(&first.bot, task, &send_id, &text),
-        );
+        let bot = in_flight.first().bot.clone();
+        let send_id = in_flight.send_id().to_owned();
+        let text = in_flight.text();
+        let sent = in_flight.deliver(state, || title, |task| send(&bot, task, &send_id, &text));
         pass.sent.set(true);
         match sent {
-            Ok(conversation) => {
-                let sent_ms = now_ms();
-                let to = attempt.target.to.as_str();
-                for queued in &batch {
-                    let wake = &queued.wake;
-                    log!(
-                        "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={} bundle={}",
-                        if queued.notice {
-                            "cap"
-                        } else {
-                            wake.kind.as_str()
-                        },
-                        wake.thread_id,
-                        wake.bot,
-                        wake.via.map_or("approval", Via::as_str),
-                        sent_ms - queued.event_ms,
-                        batch.len()
-                    );
-                    state.add_wake(record(queued, sent_ms, None));
-                }
-            }
+            Ok(conversation) => in_flight.record_delivered(state, &conversation, now_ms()),
             Err(why) if cli::unanswered(&why) => {
-                let now = now_ms();
-                state.no_answer(&send_id, &mut attempt, now);
-                log!(
-                    "send bot={} wakes={} failed: {why}, retry in {}s",
-                    first.bot,
-                    batch.len(),
-                    (attempt.retry_ms - now) / 1_000
-                );
-                for mut queued in batch {
-                    queued.sent_as = Some(send_id.clone());
-                    queued.attempt = Some(attempt.clone());
-                    state.queue(queued);
-                }
+                in_flight.requeue_unanswered(state, now_ms(), &why);
             }
-            Err(why) => {
-                log!("send bot={} wakes={} failed: {why}", first.bot, batch.len());
-                let original_bot = first.bot.clone();
-                for mut queued in batch {
-                    queued.sent_as = Some(send_id.clone());
-                    queued.attempts += 1;
-                    if routes.escalation.is_some() || queued.wake.kind == WakeKind::Approval {
-                        delivery_failed(state, &queued, Phase::Escalate("delivery failed".into()));
-                        continue;
-                    }
-                    if queued.attempts >= FALLBACK_AFTER
-                        && cli::refused(&why)
-                        && routes.fall_back(&mut queued.wake)
-                    {
-                        log!(
-                            "send bot={} refused thread={}, sending to the default bot instead",
-                            original_bot,
-                            queued.wake.thread_id
-                        );
-                        queued.attempts = 0;
-                        queued.attempt = None;
-                    }
-                    if queued.attempts >= MAX_ATTEMPTS {
-                        delivery_failed(
-                            state,
-                            &queued,
-                            Phase::Unresolved("delivery exhausted".into()),
-                        );
-                    } else {
-                        state.queue(queued);
-                    }
-                }
-            }
+            Err(why) => in_flight.finish_refused(state, routes, &why),
         }
     }
 }
@@ -1175,17 +1152,17 @@ fn give_up_or_retry(
     id: &str,
     thread_id: &str,
     why: &str,
-) -> bool {
+) -> StopOutcome {
     let tries = attempts.entry(id.to_owned()).or_insert(0);
     *tries += 1;
     log!("event {id} thread={thread_id} {why} (attempt {tries}/{MAX_ATTEMPTS})");
     if *tries < MAX_ATTEMPTS {
-        return false;
+        return StopOutcome::Deferred;
     }
     log!("giving up on event {id}");
     state.count_today(now_ms()).send_failed += 1;
     attempts.remove(id);
-    true
+    StopOutcome::GaveUp
 }
 
 fn delivery_failed(state: &mut State, queued: &Queued, phase: Phase) {
@@ -1331,31 +1308,256 @@ impl Target {
     }
 }
 
-fn deliver(
-    state: &mut State,
-    target: &Target,
-    thread_id: &str,
-    title: impl FnOnce() -> String,
-    send: impl FnOnce(Task) -> Result<String, String>,
-) -> Result<String, String> {
-    let sent = match &target.conversation {
-        Some(id) => send(Task::Existing(id)),
-        None => send(Task::New { title: &title() }),
-    };
-    if sent.is_ok() || sent.as_ref().is_err_and(|why| cli::answered(why)) {
-        state.unanswered.clear();
+mod boundary {
+    use super::*;
+
+    pub(super) struct Checkpointed {
+        target: Target,
     }
-    let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
-    if target.to != To::Driver {
-        state.remember_conversation(Conversation {
-            bot: target.bot.clone(),
-            thread_id: thread_id.to_owned(),
-            conversation_id: conversation.clone(),
-            used_ms: now_ms(),
-            single_use: target.to == To::Fresh,
+
+    #[must_use]
+    pub(super) struct InFlightBatch {
+        batch: Vec<Queued>,
+        send_id: String,
+        attempt: Attempt,
+        checkpointed: Checkpointed,
+    }
+
+    impl InFlightBatch {
+        pub(super) fn send_id(&self) -> &str {
+            &self.send_id
+        }
+
+        pub(super) fn first(&self) -> &Wake {
+            &self.batch[0].wake
+        }
+
+        pub(super) fn text(&self) -> String {
+            let texts: Vec<&str> = self.batch.iter().map(|q| q.wake.text.as_str()).collect();
+            bundle_text(&texts)
+        }
+
+        pub(super) fn deliver(
+            &self,
+            state: &mut State,
+            title: impl FnOnce() -> String,
+            send: impl FnOnce(Task) -> Result<String, String>,
+        ) -> Result<String, String> {
+            deliver_checkpointed(
+                state,
+                &self.checkpointed,
+                &self.first().thread_id,
+                title,
+                send,
+            )
+        }
+
+        pub(super) fn record_delivered(self, state: &mut State, conversation: &str, sent_ms: i64) {
+            let to = self.attempt.target.to.as_str();
+            let count = self.batch.len();
+            for queued in &self.batch {
+                let wake = &queued.wake;
+                log!(
+                    "wake sent kind={} thread={} bot={} via={} conv={conversation} to={to} latency_ms={} bundle={count}",
+                    if queued.notice {
+                        "cap"
+                    } else {
+                        wake.kind.as_str()
+                    },
+                    wake.thread_id,
+                    wake.bot,
+                    wake.via.map_or("approval", Via::as_str),
+                    sent_ms - queued.event_ms,
+                );
+                state.add_wake(record(queued, sent_ms, None));
+            }
+        }
+
+        pub(super) fn requeue_unanswered(mut self, state: &mut State, now: i64, why: &str) {
+            state.no_answer(&self.send_id, &mut self.attempt, now);
+            log!(
+                "send bot={} wakes={} failed: {why}, retry in {}s",
+                self.batch[0].wake.bot,
+                self.batch.len(),
+                (self.attempt.retry_ms - now) / 1_000
+            );
+            for mut queued in self.batch {
+                queued.sent_as = Some(self.send_id.clone());
+                queued.attempt = Some(self.attempt.clone());
+                state.queue(queued);
+            }
+        }
+
+        pub(super) fn finish_refused(self, state: &mut State, routes: &Routes, why: &str) {
+            let original_bot = self.batch[0].wake.bot.clone();
+            log!(
+                "send bot={original_bot} wakes={} failed: {why}",
+                self.batch.len()
+            );
+            for mut queued in self.batch {
+                queued.sent_as = Some(self.send_id.clone());
+                queued.attempts += 1;
+                if routes.escalation.is_some() || queued.wake.kind == WakeKind::Approval {
+                    delivery_failed(state, &queued, Phase::Escalate("delivery failed".into()));
+                    continue;
+                }
+                if queued.attempts >= FALLBACK_AFTER
+                    && cli::refused(why)
+                    && routes.fall_back(&mut queued.wake)
+                {
+                    log!(
+                        "send bot={original_bot} refused thread={}, sending to the default bot instead",
+                        queued.wake.thread_id
+                    );
+                    queued.attempts = 0;
+                    queued.attempt = None;
+                }
+                if queued.attempts >= MAX_ATTEMPTS {
+                    delivery_failed(
+                        state,
+                        &queued,
+                        Phase::Unresolved("delivery exhausted".into()),
+                    );
+                } else {
+                    state.queue(queued);
+                }
+            }
+        }
+
+        pub(super) fn finish_dry_run(self) {
+            log!(
+                "dry-run would send bot={} id={} wakes={} {}",
+                self.batch[0].wake.bot,
+                self.send_id,
+                self.batch.len(),
+                self.attempt.target.describe()
+            );
+        }
+    }
+
+    pub(super) fn prepare_due(state: &mut State, now: i64, routes: &Routes) -> Vec<Vec<Queued>> {
+        let due = state.take_due(now, routes);
+        // Unsent batches stay ahead of newer wakes across pauses and restarts.
+        state.outbox.splice(0..0, due.iter().flatten().cloned());
+        due
+    }
+
+    pub(super) fn checkpoint_batch(
+        config: &Config,
+        state: &mut State,
+        batch: Vec<Queued>,
+        send_id: String,
+        attempt: Attempt,
+    ) -> Result<InFlightBatch, String> {
+        let mut previous = Vec::with_capacity(batch.len());
+        for (idx, q) in state.outbox.iter_mut().enumerate() {
+            if batch
+                .iter()
+                .any(|member| member.wake.send_id == q.wake.send_id)
+            {
+                previous.push((idx, q.sent_as.clone(), q.attempt.clone()));
+                q.sent_as = Some(send_id.clone());
+                q.attempt = Some(attempt.clone());
+            }
+        }
+        if previous.len() != batch.len() {
+            for (idx, sent_as, prev_attempt) in previous {
+                state.outbox[idx].sent_as = sent_as;
+                state.outbox[idx].attempt = prev_attempt;
+            }
+            return Err("batch missing from outbox before checkpoint".into());
+        }
+        if !config.dry_run
+            && let Err(why) = state.save(&config.state_path, now_ms())
+        {
+            for (idx, sent_as, prev_attempt) in previous {
+                state.outbox[idx].sent_as = sent_as;
+                state.outbox[idx].attempt = prev_attempt;
+            }
+            return Err(format!("bot={}: {why}", batch[0].wake.bot));
+        }
+        state
+            .outbox
+            .retain(|q| q.sent_as.as_ref() != Some(&send_id));
+        let checkpointed = Checkpointed {
+            target: attempt.target.clone(),
+        };
+        Ok(InFlightBatch {
+            batch,
+            send_id,
+            attempt,
+            checkpointed,
+        })
+    }
+
+    pub(super) fn checkpoint_recovery(
+        config: &Config,
+        state: &mut State,
+        index: usize,
+        phase: &Phase,
+        base: &Recovery,
+        attempt: &Attempt,
+    ) -> Result<Checkpointed, String> {
+        let previous = state.wakes[index].recovery.clone();
+        state.wakes[index].recovery = Some(Recovery {
+            phase: phase.clone(),
+            attempt: Some(attempt.clone()),
+            ..base.clone()
         });
+        if let Err(why) = state.checkpoint(&config.state_path) {
+            state.wakes[index].recovery = previous;
+            return Err(why.to_string());
+        }
+        Ok(Checkpointed {
+            target: attempt.target.clone(),
+        })
     }
-    Ok(conversation)
+
+    pub(super) fn deliver_checkpointed(
+        state: &mut State,
+        checkpointed: &Checkpointed,
+        thread_id: &str,
+        title: impl FnOnce() -> String,
+        send: impl FnOnce(Task) -> Result<String, String>,
+    ) -> Result<String, String> {
+        deliver(state, &checkpointed.target, thread_id, title, send)
+    }
+
+    pub(super) fn deliver_alert(
+        state: &mut State,
+        target: &Target,
+        title: impl FnOnce() -> String,
+        send: impl FnOnce(Task) -> Result<String, String>,
+    ) -> Result<String, String> {
+        deliver(state, target, ALERT_THREAD, title, send)
+    }
+
+    fn deliver(
+        state: &mut State,
+        target: &Target,
+        thread_id: &str,
+        title: impl FnOnce() -> String,
+        send: impl FnOnce(Task) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let sent = match &target.conversation {
+            Some(id) => send(Task::Existing(id)),
+            None => send(Task::New { title: &title() }),
+        };
+        if sent.is_ok() || sent.as_ref().is_err_and(|why| cli::answered(why)) {
+            state.unanswered.clear();
+        }
+        let conversation = sent.map_err(|why| format!("{why} ({})", target.describe()))?;
+        if target.to != To::Driver {
+            state.remember_conversation(Conversation {
+                bot: target.bot.clone(),
+                thread_id: thread_id.to_owned(),
+                conversation_id: conversation.clone(),
+                used_ms: now_ms(),
+                single_use: target.to == To::Fresh,
+            });
+        }
+        Ok(conversation)
+    }
 }
 
 fn new_title(mcp: &Mcp, thread_id: &str) -> String {
@@ -1412,10 +1614,9 @@ fn alert_auth(
     );
     let target = attempt.target.clone();
     let (current, bot) = (bot, &target.bot);
-    let sent = deliver(
+    let sent = boundary::deliver_alert(
         state,
         &target,
-        ALERT_THREAD,
         || "T3: t3-wake alerts".to_owned(),
         |task| send(bot, task, &id, text),
     );
@@ -1663,19 +1864,17 @@ fn recover(
         if repeated.is_none() && attempt.target.to == To::New && state.opening(bot, &w.thread_id) {
             break 'stage;
         }
-        // A crash repeats the same stage ID. No recovery send creates another wake record.
-        state.wakes[index].recovery = Some(Recovery {
-            phase: phase.clone(),
-            attempt: Some(attempt.clone()),
-            ..r.clone()
-        });
-        if let Err(why) = state.checkpoint(&config.state_path) {
-            log!(
-                "cannot save recovery thread={} bot={bot}: {why}",
-                w.thread_id
-            );
-            return None;
-        }
+        let checkpointed =
+            match boundary::checkpoint_recovery(config, state, index, &phase, &r, &attempt) {
+                Ok(checkpointed) => checkpointed,
+                Err(why) => {
+                    log!(
+                        "cannot save recovery thread={} bot={bot}: {why}",
+                        w.thread_id
+                    );
+                    return None;
+                }
+            };
         let id = format!("{}-{stage}", w.send_id);
         let run = w
             .run_ordinal
@@ -1686,9 +1885,9 @@ fn recover(
             w.kind,
             w.thread_id.lines().next().unwrap_or_default()
         );
-        let sent = deliver(
+        let sent = boundary::deliver_checkpointed(
             state,
-            &attempt.target,
+            &checkpointed,
             &w.thread_id,
             || "T3: wake recovery".into(),
             |task| send(bot, task, &id, &text),
@@ -2330,7 +2529,11 @@ mod tests {
         for thread in ["full-report", "cut-report"] {
             for id in ["poll", "reconcile"] {
                 let event = settled(id, thread, 3);
-                assert!(handle(&mcp, &routes(), &mut state, &mut HashMap::new(), &event).unwrap());
+                assert!(
+                    handle(&mcp, &routes(), &mut state, &mut HashMap::new(), &event)
+                        .unwrap()
+                        .advance_cursor()
+                );
             }
         }
         assert_eq!(
@@ -2396,7 +2599,9 @@ mod tests {
     #[test]
     fn an_event_that_keeps_failing_is_given_up_so_the_feed_moves_on() {
         let (mut state, mut attempts) = (State::default(), HashMap::new());
-        let mut fail = || give_up_or_retry(&mut state, &mut attempts, "e-1", "t-1", "unreadable");
+        let mut fail = || {
+            give_up_or_retry(&mut state, &mut attempts, "e-1", "t-1", "unreadable").advance_cursor()
+        };
         assert!((0..10).any(|_| fail()));
     }
 
@@ -2718,7 +2923,10 @@ mod tests {
             run_id: RUN.into(),
             outcome: Outcome::Failed,
         };
-        handle(&mcp, &routes, &mut state, &mut HashMap::new(), &event).unwrap();
+        assert_eq!(
+            handle(&mcp, &routes, &mut state, &mut HashMap::new(), &event).unwrap(),
+            StopOutcome::Queued
+        );
         flush_outbox(&config, &mcp, &routes, &mut state, |bot, _, _, _| {
             assert_eq!(bot, "bot-default");
             Err("openmausbot exited exit status: 5: not allowed".into())
@@ -3974,7 +4182,11 @@ mod tests {
                 ..settled("e-1", "t-1", 3)
             };
             for _ in 0..2 {
-                handle(&mcp, &routes, &mut state, &mut HashMap::new(), &stop).unwrap();
+                assert!(
+                    handle(&mcp, &routes, &mut state, &mut HashMap::new(), &stop)
+                        .unwrap()
+                        .advance_cursor()
+                );
             }
             assert_eq!(
                 conversations(&state),
@@ -4170,10 +4382,413 @@ mod tests {
                 [Some(send_id)],
                 "a crash after the send must resend this id"
             );
+            assert_eq!(
+                saved.outbox[0]
+                    .attempt
+                    .as_ref()
+                    .map(|a| a.target.bot.as_str()),
+                Some("bot-b"),
+                "a crash after the send must keep the exact target"
+            );
             Ok("conv-d".into())
         });
         assert_eq!(state.wakes.len(), 1);
         assert!(state.conversations.is_empty());
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    fn serve_mcp(handler: impl Fn(Value) -> Value + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .to_lowercase()
+                            .split("content-length: ")
+                            .nth(1)
+                            .and_then(|rest| rest.split("\r\n").next()?.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length || n == 0 {
+                            break body.to_owned();
+                        }
+                    } else if n == 0 {
+                        break String::new();
+                    }
+                };
+                let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+                let result = handler(parsed);
+                let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        url
+    }
+
+    fn run_tick(
+        config: &Config,
+        mcp: &Mcp,
+        routes: &Routes,
+        state: &mut State,
+        bots: &Directory,
+        send: impl Fn(&str, Task, &str, &str) -> Result<String, String>,
+    ) {
+        let env = TickEnv {
+            config,
+            mcp,
+            routes,
+            revision: "rev-1",
+            bots,
+        };
+        let mut runtime = Runtime {
+            archive_due_ms: i64::MAX,
+            ..Runtime::default()
+        };
+        super::tick(&env, state, &mut runtime, send, |_, _| {
+            Err("archive unused".into())
+        });
+    }
+
+    #[test]
+    fn tick_reconciles_a_feed_gap_without_dropping_a_newer_run_behind_a_delayed_wake() {
+        let config = scratch("tick-gap-reconcile");
+        let now = now_ms();
+        let run3 = "run:thread:t-1:ordinal:3";
+        let settled_ms = now - 90_000;
+        let settled_at = format_iso(settled_ms);
+        let tool_text = |v: Value| json!({"content": [{"type": "text", "text": v.to_string()}]});
+        let url = serve_mcp(move |req| {
+            let params = &req["params"];
+            let args = &params["arguments"];
+            match req["method"].as_str().unwrap_or_default() {
+                "events/poll" => {
+                    let truncated =
+                        params["name"] == "thread.run_settled" && params["cursor"] == "c1";
+                    json!({"cursor": "c2", "events": [], "truncated": truncated, "hasMore": false, "nextPollMs": 30000})
+                }
+                _ => match params["name"].as_str().unwrap_or_default() {
+                    "t3_thread_list" if args["statuses"][0] == "completed" => tool_text(json!({
+                        "threads": [{
+                            "threadId": "t-1", "projectId": "p-1", "status": "completed",
+                            "latestRunId": run3, "updatedAt": settled_at,
+                            "relationshipToParent": null, "itemCount": 2
+                        }]
+                    })),
+                    "t3_thread_list" => tool_text(json!({"threads": []})),
+                    "list_thread_pull_requests" => tool_text(json!({"pullRequests": []})),
+                    _ => tool_text(json!({
+                        "hasMore": false,
+                        "thread": {
+                            "threadId": "t-1", "projectId": "p-1", "title": "Job",
+                            "status": "completed", "latestRunId": run3, "activeRunId": null,
+                            "pendingRequestCount": 0, "pendingBackgroundTasks": [],
+                            "blockedOnThreadWait": false, "pullRequests": [], "runCount": 3
+                        },
+                        "recentRuns": [{"runId": run3, "status": "completed", "completedAt": settled_at}],
+                        "items": [{"position": 1, "type": "assistant_message", "runId": run3, "text": "Run 3 done."}]
+                    })),
+                },
+            }
+        });
+        let mcp = Mcp::new(url, "token".into());
+        let mut state = State {
+            synced_ms: Some(now - 600_000),
+            ..State::default()
+        };
+        state
+            .cursors
+            .insert("thread.run_settled".into(), "c1".into());
+        state.add_wake(WakeRecord {
+            send_id: decide::send_id(WakeKind::Parked, "t-1", "run:thread:t-1:ordinal:2"),
+            thread_id: "t-1".into(),
+            kind: "parked".into(),
+            bot: "bot-lead".into(),
+            run_ordinal: Some(2),
+            event_ms: now - 180_000,
+            sent_ms: now - 10_000,
+            ..WakeRecord::default()
+        });
+        state.add_wake(WakeRecord {
+            send_id: decide::send_id(WakeKind::Approval, "t-1", "a-1"),
+            thread_id: "t-1".into(),
+            kind: "approval".into(),
+            bot: "bot-approval".into(),
+            request_id: Some("a-1".into()),
+            event_ms: now - 20_000,
+            sent_ms: now - 10_000,
+            ..WakeRecord::default()
+        });
+        let sent = std::cell::RefCell::new(Vec::new());
+        run_tick(
+            &config,
+            &mcp,
+            &routes(),
+            &mut state,
+            &Directory::fixture(),
+            |bot, _, id, _| {
+                sent.borrow_mut().push((bot.to_owned(), id.to_owned()));
+                Ok("conv-1".into())
+            },
+        );
+        let want_id = decide::send_id(WakeKind::Parked, "t-1", run3);
+        assert_eq!(*sent.borrow(), [("bot-lead".into(), want_id.clone())]);
+        assert_eq!(state.gap_from_ms, None);
+        assert!(state.already_sent(&want_id));
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn tick_recovers_unacted_failures_and_escalates_paused_outbox_wakes() {
+        let config = scratch("tick-recovery-paused");
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let bots = Directory::fixture();
+        let mut routes = escalating();
+        routes.projects.insert(
+            "p-paused".into(),
+            Route {
+                bot: "bot-paused".into(),
+                name: Some("Paused".into()),
+            },
+        );
+        let mut state = State::default();
+        let mut unacted = record(&stop("t-1", WakeKind::Failed), now_ms() - FOLLOWUP_MS, None);
+        unacted.recovery.as_mut().unwrap().next_ms = now_ms() - 1;
+        state.add_wake(unacted);
+
+        let mut paused_queued = stop("t-paused", WakeKind::Parked);
+        paused_queued.wake.project_id = "p-paused".into();
+        paused_queued.wake.bot = "bot-paused".into();
+        paused_queued.event_ms = now_ms();
+        state.queue(paused_queued);
+
+        let sent = std::cell::RefCell::new(Vec::new());
+        run_tick(
+            &config,
+            &mcp,
+            &routes,
+            &mut state,
+            &bots,
+            |bot, _, id, _| {
+                sent.borrow_mut().push((bot.to_owned(), id.to_owned()));
+                Ok("conv-rec".into())
+            },
+        );
+        assert_eq!(
+            *sent.borrow(),
+            [
+                ("bot-lead".into(), "stop-t-1-retry-1".into()),
+                ("bot-alert".into(), "stop-t-paused-escalation".into()),
+            ]
+        );
+        assert!(state.outbox.is_empty());
+        assert_eq!(state.wakes[0].recovery.as_ref().unwrap().retries, 1);
+        assert_eq!(
+            state.wakes[1].recovery.as_ref().unwrap().phase,
+            Phase::Escalated("bot-alert".into())
+        );
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn tick_resumes_a_long_card_activity_scan_across_state_restarts() {
+        let config = scratch("tick-card-restart");
+        let now = now_ms();
+        let at = format_iso(now - 90_000);
+        let total = 12_i64;
+        let tool_text = |v: Value| json!({"content": [{"type": "text", "text": v.to_string()}]});
+        let url = serve_mcp(move |req| {
+            let params = &req["params"];
+            let args = &params["arguments"];
+            match req["method"].as_str().unwrap_or_default() {
+                "events/poll" => {
+                    json!({"cursor": "c1", "events": [], "truncated": false, "hasMore": false, "nextPollMs": 30000})
+                }
+                _ => match params["name"].as_str().unwrap_or_default() {
+                    "t3_thread_list" => tool_text(json!({
+                        "threads": [{
+                            "threadId": "t-card", "projectId": "p-1", "status": "running",
+                            "latestRunId": RUN, "updatedAt": at,
+                            "relationshipToParent": null, "itemCount": total
+                        }]
+                    })),
+                    "t3_thread_read" if args["view"] == "activity" => {
+                        let before = args["beforePosition"].as_i64();
+                        let pos = before.unwrap_or(total) - 1;
+                        let item = if pos == 0 {
+                            json!({
+                                "position": 0, "type": "secret_request", "status": "waiting",
+                                "itemId": "turn-item:secret-request:t-card:1",
+                                "title": "Job service key", "runId": RUN, "updatedAt": at
+                            })
+                        } else {
+                            json!({"position": pos, "type": "tool_call", "status": "completed"})
+                        };
+                        tool_text(json!({
+                            "thread": {"threadId": "t-card", "title": "Card Job", "itemCount": total},
+                            "hasMore": before.is_some(),
+                            "items": [item],
+                            "earlierPosition": (pos > 0).then_some(pos),
+                            "nextPosition": pos
+                        }))
+                    }
+                    _ => tool_text(json!({
+                        "hasMore": false,
+                        "thread": {"threadId": "t-card", "projectId": "p-1", "title": "Card Job", "runCount": 1},
+                        "items": [{"position": 0, "type": "assistant_message", "runId": RUN, "text": "Need key."}],
+                        "nextPosition": 0
+                    })),
+                },
+            }
+        });
+        let mcp = Mcp::new(url, "token".into());
+        let sent = std::cell::RefCell::new(Vec::new());
+        for _ in 0..3 {
+            let mut state = State::load(&config.state_path).unwrap();
+            run_tick(
+                &config,
+                &mcp,
+                &routes(),
+                &mut state,
+                &Directory::fixture(),
+                |bot, _, id, text| {
+                    sent.borrow_mut()
+                        .push((bot.to_owned(), id.to_owned(), text.to_owned()));
+                    Ok("conv-card".into())
+                },
+            );
+        }
+        let calls = sent.borrow();
+        assert_eq!(
+            calls.len(),
+            1,
+            "buried card must be found once across restarts"
+        );
+        assert_eq!(calls[0].0, "bot-lead");
+        assert!(calls[0].2.contains("Job service key"));
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn tick_wakes_a_reused_thread_whose_earlier_pr_was_merged() {
+        let config = scratch("tick-reused-thread");
+        let now = now_ms();
+        let started_at = format_iso(now - 120_000);
+        let settled_at = format_iso(now - 90_000);
+        let run4 = "run:thread:t-reused:ordinal:4";
+        let tool_text = |v: Value| json!({"content": [{"type": "text", "text": v.to_string()}]});
+        let url = serve_mcp(move |req| {
+            let params = &req["params"];
+            match req["method"].as_str().unwrap_or_default() {
+                "events/poll"
+                    if params["name"] == "thread.run_settled" && params["cursor"].is_null() =>
+                {
+                    json!({
+                        "cursor": "c2",
+                        "events": [{
+                            "eventId": "ev-reused", "name": "thread.run_settled",
+                            "data": {
+                                "threadId": "t-reused", "projectId": "p-1",
+                                "runId": run4, "outcome": "completed", "occurredAt": settled_at
+                            }
+                        }],
+                        "truncated": false, "hasMore": false, "nextPollMs": 30000
+                    })
+                }
+                "events/poll" => {
+                    json!({"cursor": "c2", "events": [], "truncated": false, "hasMore": false, "nextPollMs": 30000})
+                }
+                _ => match params["name"].as_str().unwrap_or_default() {
+                    "t3_thread_list" => tool_text(json!({"threads": []})),
+                    "list_thread_pull_requests" => tool_text(json!({
+                        "pullRequests": [{"repository": "org/repo", "number": 7, "state": "merged"}]
+                    })),
+                    _ => tool_text(json!({
+                        "hasMore": false,
+                        "thread": {
+                            "threadId": "t-reused", "projectId": "p-1", "title": "Reused",
+                            "latestRunId": run4, "activeRunId": null,
+                            "pendingRequestCount": 0, "pendingBackgroundTasks": [],
+                            "blockedOnThreadWait": false, "pullRequests": [], "runCount": 4
+                        },
+                        "recentRuns": [{"runId": run4, "status": "completed", "startedAt": started_at, "completedAt": settled_at}],
+                        "items": [{"position": 1, "type": "assistant_message", "runId": run4, "text": "Fresh follow-up report.", "textTruncated": false}],
+                        "nextPosition": 1
+                    })),
+                },
+            }
+        });
+        let mcp = Mcp::new(url, "token".into());
+        let mut state = State::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        run_tick(
+            &config,
+            &mcp,
+            &routes(),
+            &mut state,
+            &Directory::fixture(),
+            |bot, _, id, text| {
+                sent.borrow_mut()
+                    .push((bot.to_owned(), id.to_owned(), text.to_owned()));
+                Ok("conv-reused".into())
+            },
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(sent.borrow()[0].2.contains("Fresh follow-up report."));
+        fs::remove_dir_all(config.config_dir).unwrap();
+    }
+
+    #[test]
+    fn drain_does_not_report_caught_up_when_ten_pages_leave_more_events() {
+        let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = pages.clone();
+        let url = serve_mcp(move |_| {
+            let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+            json!({"cursor": format!("c{n}"), "events": [], "truncated": false, "hasMore": true, "nextPollMs": 30000})
+        });
+        let mcp = Mcp::new(url, "token".into());
+        let mut state = State::default();
+        let (_, done) = poll_run_settled(&mcp, &mut state).unwrap();
+        assert_eq!(pages.load(Ordering::SeqCst), 10);
+        assert!(!done, "unread pages remain beyond the 10-page cap");
+    }
+
+    #[test]
+    fn failed_pre_send_save_leaves_outbox_and_recovery_unmarked() {
+        let config = scratch("save-fail");
+        fs::create_dir_all(config.state_path.with_extension("tmp")).unwrap();
+        let mcp = Mcp::new(fake_t3().url, "token".into());
+        let mut state = State::default();
+        state.queue(stop("t-1", WakeKind::Failed));
+        flush_outbox(&config, &mcp, &escalating(), &mut state, |_, _, _, _| {
+            panic!("send must not run when checkpoint save fails")
+        });
+        assert_eq!(state.outbox.len(), 1);
+        assert_eq!(state.outbox[0].sent_as, None);
+        assert_eq!(state.outbox[0].attempt, None);
+
+        let mut wake = record(&stop("t-2", WakeKind::Failed), now_ms(), None);
+        wake.recovery.as_mut().unwrap().next_ms = now_ms();
+        let mut state = State::default();
+        state.add_wake(wake);
+        follow_up(
+            &config,
+            &mcp,
+            &escalating(),
+            &mut state,
+            &Directory::fixture(),
+            |_, _, _, _| panic!("recovery send must not run when checkpoint fails"),
+        );
+        assert_eq!(state.wakes[0].recovery.as_ref().unwrap().attempt, None);
         fs::remove_dir_all(config.config_dir).unwrap();
     }
 }

@@ -454,6 +454,22 @@ impl State {
         self.wakes.iter().any(|w| w.send_id == send_id)
             || self.outbox.iter().any(|q| q.wake.send_id == send_id)
     }
+
+    pub fn run_covered(&self, thread_id: &str, run_id: &str, settled_ms: i64) -> bool {
+        let ordinal = crate::decide::run_ordinal(run_id).parse::<u64>().ok();
+        self.wakes.iter().any(|w| {
+            if w.thread_id != thread_id || w.kind == "approval" || w.undelivered {
+                return false;
+            }
+            if w.notice && w.run_ordinal.is_none() {
+                return w.sent_ms >= settled_ms;
+            }
+            ordinal
+                .zip(w.run_ordinal)
+                .is_some_and(|(cur, seen)| seen >= cur)
+                || w.event_ms >= settled_ms
+        })
+    }
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -924,5 +940,57 @@ mod tests {
         }
         state.outbox.extend(bundle.clone());
         assert_eq!(state.take_due(BUNDLE_MS + 3_000, &routes), [bundle]);
+    }
+
+    #[test]
+    fn a_delayed_earlier_wake_or_approval_never_covers_a_newer_settled_run() {
+        let mut state = State::default();
+        let run3 = "run:thread:t1:ordinal:3";
+        state.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            kind: "parked".into(),
+            run_ordinal: Some(2),
+            event_ms: 1_000,
+            sent_ms: 90_000,
+            ..WakeRecord::default()
+        });
+        state.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            kind: "approval".into(),
+            event_ms: 80_000,
+            sent_ms: 90_000,
+            ..WakeRecord::default()
+        });
+        state.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            kind: "question".into(),
+            event_ms: 80_000,
+            sent_ms: 90_000,
+            undelivered: true,
+            ..WakeRecord::default()
+        });
+        assert!(!state.run_covered("t1", run3, 40_000));
+
+        state.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            kind: "parked".into(),
+            run_ordinal: Some(4),
+            event_ms: 50_000,
+            sent_ms: 55_000,
+            ..WakeRecord::default()
+        });
+        assert!(state.run_covered("t1", run3, 40_000));
+
+        let mut legacy = State::default();
+        legacy.add_wake(WakeRecord {
+            thread_id: "t1".into(),
+            kind: "cap".into(),
+            notice: true,
+            sent_ms: 45_000,
+            ..WakeRecord::default()
+        });
+        assert!(legacy.run_covered("t1", run3, 40_000));
+        legacy.wakes[0].undelivered = true;
+        assert!(!legacy.run_covered("t1", run3, 40_000));
     }
 }
