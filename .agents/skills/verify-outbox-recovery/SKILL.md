@@ -37,7 +37,7 @@ The model checks two stops on one thread for one non-fresh bot under four invari
 
 `scripts/check.sh` passes only when all four checks report zero violations.
 
-1. `outbox_recovery` enumerates all 340 ordered queues of 1 to 4 driver-conversation questions across 1,948 send boundaries and earlier timeout sequences. It reloads `state.json` on entry to the sender and checks wake ID conservation, `sent_as`, and `attempt` presence for attempted batches while later batches remain unmarked.
+1. `outbox_recovery` enumerates all 340 ordered queues of 1 to 4 driver-conversation questions across 1,948 send boundaries and earlier timeout sequences. It reloads `state.json` on entry to the sender and checks wake ID conservation, `sent_as`, and `attempt` presence for attempted batches while later batches remain unmarked. After three consecutive timeouts on distinct messages the checker resumes flushing after the pause.
 2. `opening_and_restart_conservation` checks 50 two-stop scenarios on one non-fresh `(bot, thread)` across split batches, second-poll arrivals, crashes before post-send save, lost answers, unreachable sends, and refusals. It requires wake ID conservation on disk before every send, a persisted `attempt` matching the `Task`, at most one opened conversation, identical `(bot, task, text)` on repeats, and a delivered or recorded outcome for every stop.
 3. `feed_cursor_gap_replay` checks cursor-held replay after restart, 503 poll errors, and truncated polls behind a delayed earlier wake. It requires no duplicate send on replay and recovery of the missed run into one conversation.
 4. `recovery_checkpoint_and_restart` checks 15 recovery scenarios across reminder and escalation stages under crashes, lost answers, unreachable sends, and refusals. It requires a persisted `recovery.attempt` on disk before every send, at most one opened conversation per bot, and a terminal phase or retry advance.
@@ -56,7 +56,7 @@ Last checked against `1e62a93f9166ed27bccac5298d928df534d82ad0`. Compare the wor
 
 To check sensitivity in a disposable copy, apply any one of these edits and confirm `scripts/check.sh` fails.
 
-- Remove `state.outbox.extend(due.iter().flatten().cloned());` in `boundary::prepare_due`.
+- Remove `state.outbox.splice(0..0, due.iter().flatten().cloned());` in `boundary::prepare_due`.
 - Omit `q.attempt = Some(attempt.clone());` in `boundary::checkpoint_batch`.
 - Skip `state.checkpoint(&config.state_path)` in `boundary::checkpoint_recovery`.
 - Return `false` from `State::opening`.

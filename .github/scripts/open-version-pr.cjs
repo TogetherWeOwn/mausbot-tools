@@ -102,6 +102,13 @@ async function main(env) {
   const tip = git("ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0];
   if (tip) {
     git("fetch", "--quiet", "origin", `refs/heads/${branch}`);
+    // GitHub refuses a pull request with no commits. This is what a merge commit leaves once it is
+    // reverted: main lacks the version but holds the branch's commits.
+    if (git("rev-list", "--count", `${base}..${tip}`) === "0") {
+      throw new Error(
+        `${branch} is already merged into ${BASE}, which no longer records ${version}. Nothing was pushed. Delete that branch, then re-run this job.`,
+      );
+    }
     if (!holdsOnlyVersion(tip, base, version)) {
       throw new Error(
         `${branch} holds changes other than version ${version}. Nothing was pushed. Delete or rename that branch, then re-run this job.`,

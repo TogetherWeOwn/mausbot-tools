@@ -138,7 +138,7 @@ async function verifyOutage(env, state, polls) {
   const read = (file) => fs.readFileSync(`${env.HOME}/${file}`, "utf8").split("\n").filter(Boolean);
   const file = `${state}/state.json`;
   fs.writeFileSync(`${env.HOME}/down`, "");
-  for (const [tick, sends] of [[1, 1], [2, 1], [3, 2], [4, 4]]) {
+  for (const [tick, sends] of [[1, 3], [2, 3], [3, 4], [4, 6]]) {
     console.log("tick", tick);
     if (tick > 2) {
       const saved = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -150,16 +150,17 @@ async function verifyOutage(env, state, polls) {
     const log = await runOnce(env, "--once");
     const ids = read("ids");
     console.log("send ids", ids, "state", fs.readFileSync(file, "utf8").replace(/\s+/g, " "));
-    assert.equal(ids.length, sends, "one try per tick while the server is down, none during a wait");
-    const failed = /failed: openmausbot exited exit status: 5: cannot reach OpenMausBot \(to=new\), retry in 60s/;
-    if (tick % 2) assert.match(log, failed);
-    else assert.doesNotMatch(log, /failed:/);
+    assert.equal(ids.length, sends, "three tries start a wait, then one try per wait while the server is down");
+    const failed = /failed: openmausbot exited exit status: 5: cannot reach OpenMausBot \(to=new\), retry in (\d+)s/g;
+    const waits = [...log.matchAll(failed)].map((match) => match[1]);
+    assert.deepEqual(waits, { 1: ["60", "60", "60"], 3: ["120"] }[tick] ?? []);
+    assert.equal(log.match(/failed:/g)?.length ?? 0, waits.length);
   }
-  const [question, approval, stop, repeat] = read("ids");
+  const [question, approval, stop, ...repeats] = read("ids");
   assert.match(question, /^bot-lead t3w-question-/);
   assert.match(approval, /^bot-approval t3w-approval-/);
   assert.match(stop, /^bot-lead t3w-parked-/);
-  assert.equal(repeat, approval, "a repeat keeps its bot and send ID");
+  assert.deepEqual(repeats, [approval, stop, approval], "a repeat keeps its bot and send ID");
   const saved = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.deepEqual(saved.outbox, []);
   assert.deepEqual(saved.wakes.map((w) => [w.kind, w.undelivered, w.acted]).sort(), [

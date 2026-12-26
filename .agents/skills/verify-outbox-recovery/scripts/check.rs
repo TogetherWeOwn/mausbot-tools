@@ -100,6 +100,7 @@ fn snapshot(
     };
     let mut routes = Routes::default();
     routes.bots.insert("driver".into(), "bot-driver".into());
+    // Timeouts in a row pause sending. The next flush starts after it, with the other messages.
     while index.get() < batches {
         let sent = index.get();
         state.send_after_ms = 0;
